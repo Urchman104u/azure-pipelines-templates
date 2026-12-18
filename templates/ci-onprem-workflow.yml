@@ -1,0 +1,536 @@
+# =============================================================================
+# templates/ci-onprem-workflow.yml
+#
+# CI/CD for applications hosted on on-premises (or IaaS) Windows servers
+# running IIS: .NET Framework, modern .NET and static frontends. Java builds
+# produce an artifact only (no IIS deployment).
+#
+# A service repo's azure-pipelines.yml `extends` this template (see
+# examples/onprem-service/azure-pipelines.yml).
+#
+# DESTINATIONS
+#   `environments` is a list. Each entry names the branches that deploy to it:
+#
+#     dev                 -> test
+#     uat                 -> uat
+#     qa-test             -> qa
+#     staging             -> staging
+#     main / master/ prod -> prod
+#
+#   A Deploy stage is generated only for the entry that matches the branch,
+#   at compile time. Any other branch still builds, tests and scans, and
+#   publishes an artifact, but deploys nothing.
+#
+# HOW THE DEPLOY WORKS
+#   Each target server is registered as a Virtual Machine resource in an
+#   Azure DevOps Environment and tagged (e.g. iis-prod). The deployment job
+#   runs ON the server through its environment agent, so no inbound firewall
+#   rule or WinRM is needed. Approvals on the environment gate the deploy.
+#
+#   On the server:
+#     1. validate the artifact (not empty, not ZIP-only, .NET files at root)
+#     2. create the folder, app pool and IIS application if missing
+#     3. back up the current release (last N kept)
+#     4. stop the app pool -> robocopy /MIR -> start the app pool
+#     5. optional HTTP health check; on failure, restore the backup and fail
+#
+# PULL REQUESTS: build, test, scan and (optionally) email; never deploy.
+# =============================================================================
+
+parameters:
+  # ---- Service identity --------------------------------------------------------
+  - name: serviceName
+    type: string
+
+  # ---- Language build ------------------------------------------------------------
+  - name: appType
+    type: string
+    default: 'dotnet'
+    values:
+      - 'dotnet'
+      - 'frontend'
+      - 'java'
+  - name: runTests
+    type: boolean
+    default: true
+  - name: dotNetType
+    type: string
+    default: 'core'
+    values:
+      - 'core'
+      - 'framework'
+  - name: dotNetVersion
+    type: string
+    default: '8.0.x'
+  - name: solutionPath
+    type: string
+    default: '**/*.sln'
+  # Keep false for IIS: the deploy mirrors loose files into the site folder.
+  - name: zipAfterPublish
+    type: boolean
+    default: false
+  - name: frontendType
+    type: string
+    default: 'react-vite'
+  - name: nodeVersion
+    type: string
+    default: '20.x'
+  - name: frontendWorkingDirectory
+    type: string
+    default: '$(System.DefaultWorkingDirectory)'
+  - name: distFolder
+    type: string
+    default: 'dist'
+  - name: javaVersion
+    type: string
+    default: '17'
+  - name: pomFilePath
+    type: string
+    default: 'pom.xml'
+  - name: mavenGoals
+    type: string
+    default: 'clean verify'
+  - name: artifactsFeeds
+    type: string
+    default: ''
+  - name: mavenServiceConnections
+    type: string
+    default: ''
+  - name: artifactName
+    type: string
+    default: 'app'
+
+  # ---- Build agents ----------------------------------------------------------------
+  # .NET Framework needs Windows; everything else builds on Linux.
+  - name: linuxVmImage
+    type: string
+    default: 'ubuntu-latest'
+  - name: windowsVmImage
+    type: string
+    default: 'windows-latest'
+  # Optional self-hosted pool that overrides both images for the build job.
+  - name: buildAgentPool
+    type: string
+    default: ''
+
+  # ---- Security --------------------------------------------------------------------
+  - name: enableTrivy
+    type: boolean
+    default: true
+  - name: trivyVersion
+    type: string
+    default: '0.72.0'
+  - name: securityGateBranches
+    type: object
+    default:
+      - main
+      - master
+      - prod
+  - name: enableSonar
+    type: boolean
+    default: false
+  - name: sonarServiceConnection
+    type: string
+    default: ''
+  - name: sonarOrganization
+    type: string
+    default: ''
+  - name: sonarProjectKey
+    type: string
+    default: ''
+  - name: sonarProjectName
+    type: string
+    default: ''
+
+  # ---- PR email notice ---------------------------------------------------------------
+  - name: enablePrNotify
+    type: boolean
+    default: false
+  - name: protectedPrTargets
+    type: string
+    default: 'refs/heads/main,refs/heads/master,refs/heads/prod'
+  - name: notifyEmail
+    type: string
+    default: ''
+  - name: smtpHost
+    type: string
+    default: ''
+  - name: smtpPort
+    type: string
+    default: '587'
+  - name: smtpFromAddress
+    type: string
+    default: ''
+  - name: smtpUsernameSecret
+    type: string
+    default: ''
+  - name: smtpPasswordSecret
+    type: string
+    default: ''
+
+  # ---- Deployment ----------------------------------------------------------------------
+  - name: backupsToKeep
+    type: number
+    default: 3
+  # Empty iisAppPoolName / iisPhysicalPath fall back to <serviceName>-pool and
+  # C:\inetpub\apps\<serviceName>. Empty healthCheckUrl skips the check.
+  - name: environments
+    type: object
+    default:
+      - name: test
+        branches: [dev]
+        environment: 'onprem-test'
+        vmTags: 'iis-test'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: ''
+        iisPhysicalPath: ''
+        healthCheckUrl: ''
+      - name: uat
+        branches: [uat]
+        environment: 'onprem-uat'
+        vmTags: 'iis-uat'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: ''
+        iisPhysicalPath: ''
+        healthCheckUrl: ''
+      - name: qa
+        branches: [qa-test]
+        environment: 'onprem-qa'
+        vmTags: 'iis-qa'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: ''
+        iisPhysicalPath: ''
+        healthCheckUrl: ''
+      - name: staging
+        branches: [staging]
+        environment: 'onprem-staging'
+        vmTags: 'iis-staging'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: ''
+        iisPhysicalPath: ''
+        healthCheckUrl: ''
+      - name: prod
+        branches: [main, master, prod]
+        environment: 'onprem-prod'
+        vmTags: 'iis-prod'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: ''
+        iisPhysicalPath: ''
+        healthCheckUrl: ''
+
+stages:
+  # ===========================================================================
+  # PR VALIDATION
+  # ===========================================================================
+  - stage: Validate
+    displayName: 'PR validation'
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: Build
+        displayName: 'Build, test, Sonar'
+        pool:
+          ${{ if ne(parameters.buildAgentPool, '') }}:
+            name: ${{ parameters.buildAgentPool }}
+          ${{ elseif and(eq(parameters.appType, 'dotnet'), eq(parameters.dotNetType, 'framework')) }}:
+            vmImage: ${{ parameters.windowsVmImage }}
+          ${{ else }}:
+            vmImage: ${{ parameters.linuxVmImage }}
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - template: steps/build-and-analyze.yml
+            parameters:
+              appType: ${{ parameters.appType }}
+              runTests: ${{ parameters.runTests }}
+              publishArtifact: false
+              dotNetType: ${{ parameters.dotNetType }}
+              dotNetVersion: ${{ parameters.dotNetVersion }}
+              solutionPath: ${{ parameters.solutionPath }}
+              frontendType: ${{ parameters.frontendType }}
+              nodeVersion: ${{ parameters.nodeVersion }}
+              frontendWorkingDirectory: ${{ parameters.frontendWorkingDirectory }}
+              distFolder: ${{ parameters.distFolder }}
+              javaVersion: ${{ parameters.javaVersion }}
+              pomFilePath: ${{ parameters.pomFilePath }}
+              mavenGoals: ${{ parameters.mavenGoals }}
+              artifactsFeeds: ${{ parameters.artifactsFeeds }}
+              mavenServiceConnections: ${{ parameters.mavenServiceConnections }}
+              enableSonar: ${{ parameters.enableSonar }}
+              sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
+              sonarOrganization: ${{ parameters.sonarOrganization }}
+              sonarProjectKey: ${{ parameters.sonarProjectKey }}
+              sonarProjectName: ${{ parameters.sonarProjectName }}
+
+      # Trivy runs on Linux even when the build needs Windows.
+      - ${{ if eq(parameters.enableTrivy, true) }}:
+        - job: SourceScan
+          displayName: 'Trivy source scan'
+          pool:
+            vmImage: ${{ parameters.linuxVmImage }}
+          steps:
+            - checkout: self
+            - template: steps/security-scan.yml
+              parameters:
+                phase: 'source-scan'
+                trivyVersion: ${{ parameters.trivyVersion }}
+                enforce: true
+
+      - ${{ if eq(parameters.enablePrNotify, true) }}:
+        - job: Notify
+          displayName: 'Notify reviewers'
+          condition: contains(',${{ parameters.protectedPrTargets }},', format(',{0},', variables['System.PullRequest.TargetBranch']))
+          pool:
+            vmImage: ${{ parameters.linuxVmImage }}
+          steps:
+            - checkout: none
+            - template: steps/pr-notify.yml
+              parameters:
+                serviceName: ${{ parameters.serviceName }}
+                notifyEmail: ${{ parameters.notifyEmail }}
+                smtpHost: ${{ parameters.smtpHost }}
+                smtpPort: ${{ parameters.smtpPort }}
+                smtpFromAddress: ${{ parameters.smtpFromAddress }}
+                smtpUsernameSecret: ${{ parameters.smtpUsernameSecret }}
+                smtpPasswordSecret: ${{ parameters.smtpPasswordSecret }}
+                targetBranch: '$(System.PullRequest.TargetBranch)'
+                prUrl: '$(System.PullRequest.SourceRepositoryURI)/pull/$(System.PullRequest.PullRequestNumber)'
+
+  # ===========================================================================
+  # BRANCH BUILD: build, test, scan, publish artifact
+  # ===========================================================================
+  - stage: Build
+    displayName: 'Build, test and scan'
+    condition: ne(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: Build
+        displayName: 'Build, test, Sonar, publish artifact'
+        pool:
+          ${{ if ne(parameters.buildAgentPool, '') }}:
+            name: ${{ parameters.buildAgentPool }}
+          ${{ elseif and(eq(parameters.appType, 'dotnet'), eq(parameters.dotNetType, 'framework')) }}:
+            vmImage: ${{ parameters.windowsVmImage }}
+          ${{ else }}:
+            vmImage: ${{ parameters.linuxVmImage }}
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - ${{ each target in parameters.environments }}:
+            - ${{ if containsValue(target.branches, variables['Build.SourceBranchName']) }}:
+              - script: echo "Branch $(Build.SourceBranchName) deploys to '${{ target.name }}' (environment ${{ target.environment }}, servers tagged ${{ target.vmTags }})."
+                displayName: 'Show resolved destination'
+
+          - template: steps/build-and-analyze.yml
+            parameters:
+              appType: ${{ parameters.appType }}
+              runTests: ${{ parameters.runTests }}
+              publishArtifact: true
+              artifactName: ${{ parameters.artifactName }}
+              dotNetType: ${{ parameters.dotNetType }}
+              dotNetVersion: ${{ parameters.dotNetVersion }}
+              solutionPath: ${{ parameters.solutionPath }}
+              zipAfterPublish: ${{ parameters.zipAfterPublish }}
+              frontendType: ${{ parameters.frontendType }}
+              nodeVersion: ${{ parameters.nodeVersion }}
+              frontendWorkingDirectory: ${{ parameters.frontendWorkingDirectory }}
+              distFolder: ${{ parameters.distFolder }}
+              javaVersion: ${{ parameters.javaVersion }}
+              pomFilePath: ${{ parameters.pomFilePath }}
+              mavenGoals: ${{ parameters.mavenGoals }}
+              artifactsFeeds: ${{ parameters.artifactsFeeds }}
+              mavenServiceConnections: ${{ parameters.mavenServiceConnections }}
+              enableSonar: ${{ parameters.enableSonar }}
+              sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
+              sonarOrganization: ${{ parameters.sonarOrganization }}
+              sonarProjectKey: ${{ parameters.sonarProjectKey }}
+              sonarProjectName: ${{ parameters.sonarProjectName }}
+
+      - ${{ if eq(parameters.enableTrivy, true) }}:
+        - job: SourceScan
+          displayName: 'Trivy source scan'
+          pool:
+            vmImage: ${{ parameters.linuxVmImage }}
+          steps:
+            - checkout: self
+            - template: steps/security-scan.yml
+              parameters:
+                phase: 'source-scan'
+                trivyVersion: ${{ parameters.trivyVersion }}
+                enforce: ${{ containsValue(parameters.securityGateBranches, variables['Build.SourceBranchName']) }}
+
+  # ===========================================================================
+  # DEPLOY: one stage, generated only for the environment matching the branch
+  # ===========================================================================
+  - ${{ if ne(parameters.appType, 'java') }}:
+    - ${{ each target in parameters.environments }}:
+      - ${{ if containsValue(target.branches, variables['Build.SourceBranchName']) }}:
+        - stage: Deploy_${{ target.name }}
+          displayName: 'Deploy to ${{ target.name }} (IIS)'
+          dependsOn: Build
+          condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+          jobs:
+            - deployment: DeployToIIS
+              displayName: 'Deploy ${{ parameters.serviceName }} to IIS'
+              workspace:
+                clean: all
+              environment:
+                name: ${{ target.environment }}
+                resourceType: VirtualMachine
+                tags: ${{ target.vmTags }}
+              strategy:
+                runOnce:
+                  deploy:
+                    steps:
+                      - download: current
+                        artifact: ${{ parameters.artifactName }}
+
+                      - task: PowerShell@2
+                        displayName: 'Provision IIS and deploy'
+                        inputs:
+                          targetType: 'inline'
+                          errorActionPreference: 'stop'
+                          script: |
+                            Set-StrictMode -Version Latest
+                            $ErrorActionPreference = 'Stop'
+
+                            $artifactPath = $env:ARTIFACT_PATH
+                            $siteName     = $env:IIS_SITE_NAME
+                            $appName      = $env:SERVICE_NAME
+                            $appPoolName  = $env:IIS_APP_POOL
+                            $sitePath     = $env:IIS_PHYSICAL_PATH
+                            $appPath      = "/$appName"
+                            $backupRoot   = "$($sitePath)_backups"
+                            $keep         = [int]$env:BACKUPS_TO_KEEP
+
+                            Write-Host "Deploying $appName (build $env:BUILD_BUILDNUMBER) to $env:TARGET_NAME"
+                            Write-Host "  Site: $siteName  App: $appPath  Pool: $appPoolName  Path: $sitePath"
+
+                            # ---- 1. Validate the artifact -------------------------------
+                            if (-not (Test-Path -LiteralPath $artifactPath)) {
+                                throw "Artifact not found at '$artifactPath'."
+                            }
+                            $items = @(Get-ChildItem -LiteralPath $artifactPath -Force)
+                            if ($items.Count -eq 0) { throw "Artifact '$artifactPath' is empty." }
+                            $nonZip = @($items | Where-Object { $_.PSIsContainer -or $_.Extension -ne '.zip' })
+                            if ($nonZip.Count -eq 0) {
+                                throw 'Artifact contains only ZIP files. Set zipAfterPublish: false for IIS deployments.'
+                            }
+                            if ($env:APP_TYPE -eq 'dotnet' -and $env:DOTNET_TYPE -eq 'core') {
+                                $hasWebConfig = Test-Path -LiteralPath (Join-Path $artifactPath 'web.config')
+                                $hasRuntime = @(Get-ChildItem -LiteralPath $artifactPath -Filter '*.runtimeconfig.json' -File).Count -gt 0
+                                if (-not ($hasWebConfig -and $hasRuntime)) {
+                                    throw 'web.config and *.runtimeconfig.json must sit at the artifact root (check modifyOutputPath).'
+                                }
+                            }
+
+                            # ---- 2. Ensure folder, app pool and application ---------------
+                            Import-Module WebAdministration
+                            if (-not (Get-Website -Name $siteName)) {
+                                throw "Parent IIS site '$siteName' does not exist on $env:COMPUTERNAME."
+                            }
+                            if (-not (Test-Path -LiteralPath $sitePath)) {
+                                New-Item -ItemType Directory -Path $sitePath -Force | Out-Null
+                            }
+                            $poolPath = "IIS:\AppPools\$appPoolName"
+                            if (-not (Test-Path $poolPath)) {
+                                Write-Host "Creating app pool '$appPoolName'"
+                                New-WebAppPool -Name $appPoolName | Out-Null
+                            }
+                            # '' = No Managed Code (ASP.NET Core, static); 'v4.0' = .NET Framework.
+                            Set-ItemProperty $poolPath -Name managedRuntimeVersion -Value $env:MANAGED_RUNTIME
+                            Set-ItemProperty $poolPath -Name managedPipelineMode -Value 'Integrated'
+                            Set-ItemProperty $poolPath -Name processModel.identityType -Value 'ApplicationPoolIdentity'
+
+                            $existing = Get-WebApplication -Site $siteName -Name $appName
+                            if (-not $existing) {
+                                Write-Host "Creating IIS application '$appPath' under '$siteName'"
+                                New-WebApplication -Site $siteName -Name $appName -PhysicalPath $sitePath -ApplicationPool $appPoolName | Out-Null
+                            }
+                            else {
+                                Set-ItemProperty "IIS:\Sites\$siteName\$appName" -Name applicationPool -Value $appPoolName
+                                Set-ItemProperty "IIS:\Sites\$siteName\$appName" -Name physicalPath -Value $sitePath
+                            }
+
+                            # ---- 3. Back up the current release ---------------------------
+                            $backupPath = $null
+                            if (@(Get-ChildItem -LiteralPath $sitePath -Force).Count -gt 0) {
+                                $backupPath = Join-Path $backupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+                                New-Item -ItemType Directory -Path $backupPath -Force | Out-Null
+                                robocopy $sitePath $backupPath /MIR /R:2 /W:2 /NFL /NDL /NP | Out-Null
+                                if ($LASTEXITCODE -ge 8) { throw "Backup failed (robocopy exit $LASTEXITCODE)." }
+                                Write-Host "Backed up current release to $backupPath"
+                                Get-ChildItem -LiteralPath $backupRoot -Directory |
+                                    Sort-Object Name -Descending |
+                                    Select-Object -Skip $keep |
+                                    Remove-Item -Recurse -Force
+                            }
+
+                            function Wait-AppPoolState([string]$Name, [string]$State) {
+                                $deadline = (Get-Date).AddSeconds(30)
+                                while ((Get-WebAppPoolState -Name $Name).Value -ne $State) {
+                                    if ((Get-Date) -gt $deadline) { throw "App pool '$Name' did not reach '$State' within 30s." }
+                                    Start-Sleep -Seconds 1
+                                }
+                            }
+
+                            function Copy-Release([string]$From, [string]$To) {
+                                if ((Get-WebAppPoolState -Name $appPoolName).Value -ne 'Stopped') {
+                                    Stop-WebAppPool -Name $appPoolName
+                                    Wait-AppPoolState -Name $appPoolName -State 'Stopped'
+                                }
+                                try {
+                                    # robocopy: 0-7 = success variants, 8+ = failure.
+                                    robocopy $From $To /MIR /R:3 /W:5 /NFL /NDL /NP
+                                    $code = $LASTEXITCODE
+                                    $global:LASTEXITCODE = 0
+                                    if ($code -ge 8) { throw "robocopy failed with exit code $code." }
+                                }
+                                finally {
+                                    # Always bring the pool back, even if the copy failed.
+                                    Start-WebAppPool -Name $appPoolName
+                                    Wait-AppPoolState -Name $appPoolName -State 'Started'
+                                }
+                            }
+
+                            # ---- 4. Deploy ----------------------------------------------------
+                            Copy-Release -From $artifactPath -To $sitePath
+                            Write-Host 'Files deployed and app pool started.'
+
+                            # ---- 5. Health check (+ automatic restore) ------------------------
+                            if ($env:HEALTH_CHECK_URL) {
+                                $healthy = $false
+                                foreach ($attempt in 1..10) {
+                                    try {
+                                        $response = Invoke-WebRequest -Uri $env:HEALTH_CHECK_URL -UseBasicParsing -TimeoutSec 10
+                                        if ($response.StatusCode -eq 200) { $healthy = $true; break }
+                                    }
+                                    catch {
+                                        Write-Host "Health check attempt $attempt failed: $($_.Exception.Message)"
+                                    }
+                                    Start-Sleep -Seconds 6
+                                }
+                                if (-not $healthy) {
+                                    if ($backupPath) {
+                                        Write-Warning "Health check failed; restoring $backupPath"
+                                        Copy-Release -From $backupPath -To $sitePath
+                                        throw 'Deployment rolled back: the health check failed.'
+                                    }
+                                    throw 'Health check failed and there was no previous release to restore.'
+                                }
+                                Write-Host "Health check passed: $env:HEALTH_CHECK_URL"
+                            }
+
+                            $global:LASTEXITCODE = 0
+                            Write-Host 'Deployment complete.'
+                        env:
+                          ARTIFACT_PATH: '$(Pipeline.Workspace)/${{ parameters.artifactName }}'
+                          SERVICE_NAME: ${{ parameters.serviceName }}
+                          TARGET_NAME: ${{ target.name }}
+                          IIS_SITE_NAME: ${{ target.iisSiteName }}
+                          IIS_APP_POOL: ${{ coalesce(target.iisAppPoolName, format('{0}-pool', parameters.serviceName)) }}
+                          IIS_PHYSICAL_PATH: ${{ coalesce(target.iisPhysicalPath, format('C:\inetpub\apps\{0}', parameters.serviceName)) }}
+                          HEALTH_CHECK_URL: ${{ target.healthCheckUrl }}
+                          BACKUPS_TO_KEEP: ${{ parameters.backupsToKeep }}
+                          APP_TYPE: ${{ parameters.appType }}
+                          DOTNET_TYPE: ${{ parameters.dotNetType }}
+                          MANAGED_RUNTIME: ${{ iif(and(eq(parameters.appType, 'dotnet'), eq(parameters.dotNetType, 'framework')), 'v4.0', '') }}

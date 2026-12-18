@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  yamllint:
+    name: YAML lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install yamllint
+      - run: yamllint --format github .
+
+  templates:
+    name: Template validation & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Validate templates (parameters, references, values)
+        run: python tests/validate_templates.py
+      - name: Unit tests for the validator
+        run: python -m unittest discover -s tests -v
+
+  shellcheck:
+    name: ShellCheck inline Bash
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Extract inline scripts
+        run: python tests/validate_templates.py --extract-scripts build/scripts
+      - name: ShellCheck
+        # SC2154: variables come from the step's env: block, which ShellCheck cannot see.
+        # SC2034: placeholders left by the extractor.
+        run: shellcheck --severity=warning --exclude=SC2154,SC2034 build/scripts/*.sh
+
+  powershell:
+    name: PowerShell parse & PSScriptAnalyzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Extract inline scripts
+        run: python tests/validate_templates.py --extract-scripts build/scripts
+      - name: Parse and analyse
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem build/scripts -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Host "::error file=$($file.Name)::$($_.Message) (line $($_.Extent.StartLineNumber))" }
+            }
+          }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+          $findings = Invoke-ScriptAnalyzer -Path build/scripts -Severity Error
+          if ($findings) {
+            $failed = $true
+            $findings | Format-Table -AutoSize | Out-String | Write-Host
+          }
+          if ($failed) { exit 1 }
+          Write-Host "PowerShell checks passed."

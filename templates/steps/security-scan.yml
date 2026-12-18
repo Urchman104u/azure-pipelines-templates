@@ -1,0 +1,285 @@
+# =============================================================================
+# templates/steps/security-scan.yml
+#
+# One template, four phases. The orchestrators call it at different points:
+#
+#   sonar-prepare  BEFORE the language build (SonarCloud wraps .NET builds)
+#   sonar-analyze  AFTER build + tests: analyse, then publish the quality gate
+#   source-scan    Trivy filesystem scan: vulnerable dependencies, committed
+#                  secrets and IaC/Dockerfile/Kubernetes misconfigurations
+#   image-scan     Trivy scan of the container image that was just built
+#
+# Report vs gate (Trivy):
+#   - The REPORT shows everything at reportSeverity and never fails the run.
+#     Results also appear in the Tests tab as JUnit, so trends are visible.
+#   - The GATE is narrower (gateSeverity, fixable issues only) and fails the
+#     run only when `enforce` is true, or the run is a PR whose target branch
+#     is listed in enforceOnPrTargets.
+#   Teams see every finding without being blocked by noise; protected
+#   branches still refuse critical, fixable vulnerabilities.
+#
+# Suppressions: add CVE IDs to a .trivyignore file in the repo root, each with
+# a comment explaining why and an expiry date.
+# =============================================================================
+
+parameters:
+  - name: phase
+    type: string
+    values:
+      - 'sonar-prepare'
+      - 'sonar-analyze'
+      - 'source-scan'
+      - 'image-scan'
+  # java | dotnet | frontend | none - picks the SonarCloud scanner mode.
+  - name: appType
+    type: string
+    default: 'none'
+    values:
+      - 'java'
+      - 'dotnet'
+      - 'frontend'
+      - 'none'
+
+  # ---- SonarCloud ----------------------------------------------------------
+  - name: sonarServiceConnection
+    type: string
+    default: ''
+  - name: sonarOrganization
+    type: string
+    default: ''
+  - name: sonarProjectKey
+    type: string
+    default: ''
+  - name: sonarProjectName
+    type: string
+    default: ''
+  # Extra sonar.* properties, one per line, without the -D prefix.
+  - name: sonarExtraProperties
+    type: string
+    default: ''
+  # The Sonar Maven scanner needs JDK 17+, even for services built on Java 8/11.
+  - name: sonarJdkVersion
+    type: string
+    default: '17'
+  - name: pomFilePath
+    type: string
+    default: 'pom.xml'
+
+  # ---- Trivy ---------------------------------------------------------------
+  - name: trivyVersion
+    type: string
+    default: '0.72.0'
+  - name: reportSeverity
+    type: string
+    default: 'HIGH,CRITICAL'
+  - name: gateSeverity
+    type: string
+    default: 'CRITICAL'
+  - name: ignoreUnfixed
+    type: boolean
+    default: true
+  - name: enforce
+    type: boolean
+    default: false
+  # Comma-separated refs, e.g. 'refs/heads/main,refs/heads/prod'.
+  - name: enforceOnPrTargets
+    type: string
+    default: ''
+  # image-scan only: an image ID or reference the local Docker daemon knows.
+  - name: imageRef
+    type: string
+    default: ''
+
+steps:
+  # ===========================================================================
+  # SONAR: PREPARE
+  # ===========================================================================
+  - ${{ if eq(parameters.phase, 'sonar-prepare') }}:
+    - ${{ if eq(parameters.appType, 'dotnet') }}:
+      - task: SonarCloudPrepare@4
+        displayName: 'Sonar: prepare (.NET)'
+        inputs:
+          SonarQube: '${{ parameters.sonarServiceConnection }}'
+          organization: '${{ parameters.sonarOrganization }}'
+          scannerMode: 'dotnet'
+          projectKey: '${{ parameters.sonarProjectKey }}'
+          projectName: '${{ parameters.sonarProjectName }}'
+          extraProperties: |
+            sonar.exclusions=**/bin/**,**/obj/**,**/Migrations/**
+            ${{ parameters.sonarExtraProperties }}
+
+    - ${{ if eq(parameters.appType, 'java') }}:
+      - task: SonarCloudPrepare@4
+        displayName: 'Sonar: prepare (Maven)'
+        inputs:
+          SonarQube: '${{ parameters.sonarServiceConnection }}'
+          organization: '${{ parameters.sonarOrganization }}'
+          scannerMode: 'other'
+          extraProperties: |
+            sonar.projectKey=${{ parameters.sonarProjectKey }}
+            sonar.projectName=${{ parameters.sonarProjectName }}
+            sonar.coverage.jacoco.xmlReportPaths=**/target/site/jacoco/jacoco.xml
+            ${{ parameters.sonarExtraProperties }}
+
+    - ${{ if eq(parameters.appType, 'frontend') }}:
+      - task: SonarCloudPrepare@4
+        displayName: 'Sonar: prepare (JavaScript/TypeScript)'
+        inputs:
+          SonarQube: '${{ parameters.sonarServiceConnection }}'
+          organization: '${{ parameters.sonarOrganization }}'
+          scannerMode: 'cli'
+          configMode: 'manual'
+          cliProjectKey: '${{ parameters.sonarProjectKey }}'
+          cliProjectName: '${{ parameters.sonarProjectName }}'
+          cliSources: '.'
+          extraProperties: |
+            sonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**
+            sonar.javascript.lcov.reportPaths=coverage/lcov.info
+            ${{ parameters.sonarExtraProperties }}
+
+  # ===========================================================================
+  # SONAR: ANALYSE + PUBLISH QUALITY GATE
+  # ===========================================================================
+  - ${{ if eq(parameters.phase, 'sonar-analyze') }}:
+    - ${{ if eq(parameters.appType, 'java') }}:
+      - task: JavaToolInstaller@0
+        displayName: 'Select JDK ${{ parameters.sonarJdkVersion }} for the Sonar scanner'
+        inputs:
+          versionSpec: '${{ parameters.sonarJdkVersion }}'
+          jdkArchitectureOption: 'x64'
+          jdkSourceOption: 'PreInstalled'
+
+      - task: Maven@4
+        displayName: 'Sonar: analyse (mvn sonar:sonar)'
+        inputs:
+          mavenPomFile: '${{ parameters.pomFilePath }}'
+          goals: 'sonar:sonar'
+          options: '-B -Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository'
+          javaHomeOption: 'Path'
+          jdkDirectory: '$(JAVA_HOME)'
+          publishJUnitResults: false
+
+    - ${{ if or(eq(parameters.appType, 'dotnet'), eq(parameters.appType, 'frontend')) }}:
+      - task: SonarCloudAnalyze@4
+        displayName: 'Sonar: analyse'
+
+    - ${{ if ne(parameters.appType, 'none') }}:
+      - task: SonarCloudPublish@4
+        displayName: 'Sonar: publish quality gate result'
+        inputs:
+          pollingTimeoutSec: '300'
+
+  # ===========================================================================
+  # TRIVY: install -> report (never fails) -> JUnit -> gate (fails if enforced)
+  # ===========================================================================
+  - ${{ if or(eq(parameters.phase, 'source-scan'), eq(parameters.phase, 'image-scan')) }}:
+    - bash: |
+        set -euo pipefail
+        if command -v trivy >/dev/null 2>&1; then
+          echo "Trivy already present: $(trivy version | head -n1)"
+        else
+          # Hosted agents are fresh VMs, so install the pinned version from
+          # Aqua Security's signed apt repository (not curl | sh).
+          echo "Installing Trivy ${TRIVY_VERSION} from the official apt repository..."
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq wget gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+            | sudo tee /etc/apt/sources.list.d/trivy.list >/dev/null
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq "trivy=${TRIVY_VERSION}*" || sudo apt-get install -y -qq trivy
+        fi
+        INSTALLED="$(trivy version | head -n1 | awk '{print $2}')"
+        if [ "$INSTALLED" != "$TRIVY_VERSION" ]; then
+          echo "##[warning]Trivy ${INSTALLED} is installed; this pipeline pins ${TRIVY_VERSION}."
+        fi
+      displayName: 'Trivy: install / verify'
+      env:
+        TRIVY_VERSION: ${{ parameters.trivyVersion }}
+
+    - bash: |
+        set -euo pipefail
+        ARGS=(--scanners "$SCANNERS" --severity "$REPORT_SEVERITY" --exit-code 0)
+        if [ "$KIND" = "fs" ]; then
+          ARGS+=(--skip-dirs node_modules --skip-dirs .git)
+        fi
+
+        echo "================ Trivy ${KIND} report (${REPORT_SEVERITY}) ================"
+        trivy "$KIND" "${ARGS[@]}" --format table "$TARGET"
+
+        TEMPLATE_PATH="/usr/local/share/trivy/templates/junit.tpl"
+        if [ -f "$TEMPLATE_PATH" ]; then
+          trivy "$KIND" "${ARGS[@]}" --skip-db-update \
+            --format template --template "@${TEMPLATE_PATH}" \
+            --output "${AGENT_TEMPDIRECTORY}/trivy-${KIND}-junit.xml" "$TARGET"
+        else
+          echo "##[warning]JUnit template not found at ${TEMPLATE_PATH}; skipping Tests-tab output."
+        fi
+      displayName: 'Trivy: ${{ parameters.phase }} report'
+      env:
+        ${{ if eq(parameters.phase, 'source-scan') }}:
+          KIND: 'fs'
+          TARGET: '$(System.DefaultWorkingDirectory)'
+          SCANNERS: 'vuln,secret,misconfig'
+        ${{ else }}:
+          KIND: 'image'
+          TARGET: '${{ parameters.imageRef }}'
+          SCANNERS: 'vuln,secret'
+        REPORT_SEVERITY: ${{ parameters.reportSeverity }}
+
+    - task: PublishTestResults@2
+      displayName: 'Trivy: publish results to the Tests tab'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '$(Agent.TempDirectory)/trivy-*-junit.xml'
+        testRunTitle: 'Trivy ${{ parameters.phase }}'
+        failTaskOnMissingResultsFile: false
+
+    - bash: |
+        set -euo pipefail
+        is_true() { [ "$1" = "True" ] || [ "$1" = "true" ]; }
+
+        ENFORCED="$ENFORCE"
+        TARGET_BRANCH="${PR_TARGET_BRANCH:-}"
+        if ! is_true "$ENFORCED" && [ -n "$TARGET_BRANCH" ] && [ -n "$ENFORCE_ON_PR_TARGETS" ]; then
+          case ",${ENFORCE_ON_PR_TARGETS}," in
+            *",${TARGET_BRANCH},"*) ENFORCED="true" ;;
+          esac
+        fi
+
+        if ! is_true "$ENFORCED"; then
+          echo "Security gate is in report-only mode for this run."
+          exit 0
+        fi
+
+        ARGS=(--scanners "$SCANNERS" --severity "$GATE_SEVERITY" --exit-code 1 --skip-db-update)
+        if is_true "$IGNORE_UNFIXED"; then
+          ARGS+=(--ignore-unfixed)
+        fi
+        if [ "$KIND" = "fs" ]; then
+          ARGS+=(--skip-dirs node_modules --skip-dirs .git)
+        fi
+
+        echo "Security gate ENFORCED: failing on ${GATE_SEVERITY} findings."
+        if ! trivy "$KIND" "${ARGS[@]}" --format table "$TARGET"; then
+          echo "##[error]Security gate failed: ${GATE_SEVERITY} findings with an available fix. Upgrade the dependency or base image, or add a justified entry to .trivyignore."
+          exit 1
+        fi
+        echo "Security gate passed."
+      displayName: 'Trivy: ${{ parameters.phase }} gate'
+      env:
+        ${{ if eq(parameters.phase, 'source-scan') }}:
+          KIND: 'fs'
+          TARGET: '$(System.DefaultWorkingDirectory)'
+          SCANNERS: 'vuln,secret,misconfig'
+        ${{ else }}:
+          KIND: 'image'
+          TARGET: '${{ parameters.imageRef }}'
+          SCANNERS: 'vuln,secret'
+        ENFORCE: ${{ parameters.enforce }}
+        ENFORCE_ON_PR_TARGETS: ${{ parameters.enforceOnPrTargets }}
+        PR_TARGET_BRANCH: $(System.PullRequest.TargetBranch)
+        GATE_SEVERITY: ${{ parameters.gateSeverity }}
+        IGNORE_UNFIXED: ${{ parameters.ignoreUnfixed }}

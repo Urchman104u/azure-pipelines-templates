@@ -1,0 +1,121 @@
+# =============================================================================
+# templates/steps/pr-notify.yml
+#
+# Email a review/approvals mailbox (e.g. a change-control or audit team)
+# whenever a pull request targets a protected branch.
+#
+# Primary vs fallback:
+#   The PRIMARY mechanism should be an Azure DevOps Service Hook on the
+#   "Pull request created" event, filtered to protected branches. It fires on
+#   the event itself, whether or not any pipeline runs.
+#   This step is the FALLBACK, running inside the PR validation build, so the
+#   notice still goes out if the Service Hook is removed or misconfigured.
+#   Wire both.
+#
+# Sends over SMTP with Python's smtplib (present on every Linux agent), so no
+# mail CLI or relay app is needed, and headers are MIME-encoded properly.
+#
+# A failed notification is a WARNING, never a failed build: the Service Hook
+# is the authoritative path and a mail outage must not block delivery.
+# =============================================================================
+
+parameters:
+  - name: serviceName
+    type: string
+  - name: notifyEmail
+    type: string
+  - name: smtpHost
+    type: string
+  - name: smtpPort
+    type: string
+    default: '587'
+  # true = STARTTLS (standard for port 587). false only for an internal
+  # relay without TLS.
+  - name: smtpUseTls
+    type: boolean
+    default: true
+  - name: smtpFromAddress
+    type: string
+  # NAMES of secret pipeline variables (never the values). Leave empty for a
+  # relay that accepts unauthenticated mail from the agent network.
+  - name: smtpUsernameSecret
+    type: string
+    default: ''
+  - name: smtpPasswordSecret
+    type: string
+    default: ''
+  - name: targetBranch
+    type: string
+  - name: prUrl
+    type: string
+    default: ''
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if [ -z "${SMTP_HOST}" ] || [ -z "${NOTIFY_EMAIL}" ]; then
+        echo "##[warning]PR notification skipped: smtpHost or notifyEmail is not set. Make sure the Service Hook is configured."
+        exit 0
+      fi
+
+      python3 - <<'PY'
+      import os
+      import smtplib
+      import ssl
+      from email.mime.text import MIMEText
+
+      env = os.environ
+      run_url = "{0}{1}/_build/results?buildId={2}".format(
+          env.get("SYSTEM_COLLECTIONURI", ""),
+          env.get("SYSTEM_TEAMPROJECT", ""),
+          env.get("BUILD_BUILDID", ""),
+      )
+      body = (
+          "A pull request was raised against a protected branch.\n\n"
+          "Service:       {service}\n"
+          "Target branch: {branch}\n"
+          "Requested by:  {who}\n"
+          "Pull request:  {pr}\n"
+          "Pipeline run:  {run}\n\n"
+          "Automated notice from the PR validation pipeline (fallback path; "
+          "the Service Hook is the primary notification).\n"
+      ).format(
+          service=env["SERVICE_NAME"],
+          branch=env["TARGET_BRANCH"],
+          who=env.get("BUILD_REQUESTEDFOR", "unknown"),
+          pr=env.get("PR_URL") or "(not available)",
+          run=run_url,
+      )
+
+      msg = MIMEText(body, "plain", "utf-8")
+      msg["Subject"] = "[PR notice] {0} -> {1}".format(env["SERVICE_NAME"], env["TARGET_BRANCH"])
+      msg["From"] = env["SMTP_FROM_ADDRESS"]
+      msg["To"] = env["NOTIFY_EMAIL"]
+
+      try:
+          server = smtplib.SMTP(env["SMTP_HOST"], int(env.get("SMTP_PORT", "587")), timeout=30)
+          if env.get("SMTP_USE_TLS", "true").lower() == "true":
+              server.starttls(context=ssl.create_default_context())
+          if env.get("SMTP_USERNAME"):
+              server.login(env["SMTP_USERNAME"], env.get("SMTP_PASSWORD", ""))
+          server.sendmail(msg["From"], [msg["To"]], msg.as_string())
+          server.quit()
+          print("PR notification sent to {0}.".format(msg["To"]))
+      except Exception as exc:  # noqa: BLE001 - never fail the build on mail errors
+          print("##[warning]PR notification failed: {0}".format(exc))
+      PY
+    displayName: 'Notify reviewers (PR against ${{ parameters.targetBranch }})'
+    env:
+      SERVICE_NAME: ${{ parameters.serviceName }}
+      TARGET_BRANCH: ${{ parameters.targetBranch }}
+      PR_URL: ${{ parameters.prUrl }}
+      NOTIFY_EMAIL: ${{ parameters.notifyEmail }}
+      SMTP_HOST: ${{ parameters.smtpHost }}
+      SMTP_PORT: ${{ parameters.smtpPort }}
+      SMTP_USE_TLS: ${{ parameters.smtpUseTls }}
+      SMTP_FROM_ADDRESS: ${{ parameters.smtpFromAddress }}
+      BUILD_REQUESTEDFOR: $(Build.RequestedFor)
+      ${{ if ne(parameters.smtpUsernameSecret, '') }}:
+        SMTP_USERNAME: $(${{ parameters.smtpUsernameSecret }})
+      ${{ if ne(parameters.smtpPasswordSecret, '') }}:
+        SMTP_PASSWORD: $(${{ parameters.smtpPasswordSecret }})

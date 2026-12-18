@@ -1,0 +1,75 @@
+# =============================================================================
+# Example: a legacy .NET Framework web app deployed to on-prem IIS servers.
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - dev
+      - uat
+      - qa-test
+      - staging
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+pr:
+  branches:
+    include:
+      - dev
+      - uat
+      - qa-test
+      - staging
+      - main
+
+resources:
+  repositories:
+    - repository: templates
+      type: github
+      name: Urchman104u/azure-pipelines-templates
+      endpoint: github-connection
+      ref: refs/tags/v1.0.0
+
+extends:
+  template: templates/ci-onprem-workflow.yml@templates
+  parameters:
+    serviceName: 'customer-portal'
+
+    appType: 'dotnet'
+    dotNetType: 'framework'               # .NET Framework -> Windows build agent
+    solutionPath: 'src/CustomerPortal.sln'
+    runTests: true
+
+    enableSonar: true
+    sonarServiceConnection: 'sonarcloud'
+    sonarOrganization: 'your-sonarcloud-org'
+    sonarProjectKey: 'your-sonarcloud-org_customer-portal'
+    sonarProjectName: 'Customer Portal'
+
+    environments:
+      - name: test
+        branches: [dev]
+        environment: 'onprem-test'
+        vmTags: 'iis-test'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: 'CustomerPortalPool'
+        iisPhysicalPath: 'D:\Sites\customer-portal'
+        healthCheckUrl: 'http://localhost/customer-portal/health'
+      - name: uat
+        branches: [uat]
+        environment: 'onprem-uat'
+        vmTags: 'iis-uat'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: 'CustomerPortalPool'
+        iisPhysicalPath: 'D:\Sites\customer-portal'
+        healthCheckUrl: 'http://localhost/customer-portal/health'
+      - name: prod
+        branches: [main]
+        environment: 'onprem-prod'          # approvals configured here
+        vmTags: 'iis-prod'
+        iisSiteName: 'Default Web Site'
+        iisAppPoolName: 'CustomerPortalPool'
+        iisPhysicalPath: 'D:\Sites\customer-portal'
+        healthCheckUrl: 'http://localhost/customer-portal/health'

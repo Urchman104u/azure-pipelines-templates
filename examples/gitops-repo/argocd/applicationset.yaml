@@ -1,0 +1,34 @@
+# One Argo CD Application per folder: apps/<service>/prod and
+# apps/<service>/sandbox/<branch>. Adding a folder adds an app; no Argo CD
+# change is needed when a team starts a new branch environment.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-apps
+  namespace: argocd
+spec:
+  goTemplate: true
+  generators:
+    - git:
+        repoURL: https://github.com/your-github-user/gitops-manifests.git
+        revision: main
+        directories:
+          - path: apps/*/prod
+          - path: apps/*/sandbox/*
+  template:
+    metadata:
+      name: '{{ index .path.segments 1 }}-{{ .path.basename }}'
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/your-github-user/gitops-manifests.git
+        targetRevision: main
+        path: '{{ .path.path }}'
+      destination:
+        server: https://kubernetes.default.svc
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=false

@@ -1,0 +1,118 @@
+# =============================================================================
+# templates/steps/java-build.yml
+#
+# Build (and optionally test) a Maven project with a specific JDK.
+#
+#   1. Select a pre-installed JDK (sets JAVA_HOME for every later step).
+#   2. Authenticate Maven to private feeds, only when any are given.
+#   3. Restore the local Maven repository from the pipeline cache.
+#   4. Run Maven, publish JUnit results and JaCoCo coverage.
+#   5. Optionally publish the built JAR/WAR files as a pipeline artifact.
+#
+# Usage:
+#   steps:
+#     - template: steps/java-build.yml
+#       parameters:
+#         javaVersion: '21'
+#         pomFilePath: 'pom.xml'
+# =============================================================================
+
+parameters:
+  - name: javaVersion
+    type: string
+    default: '17'
+  - name: pomFilePath
+    type: string
+    default: 'pom.xml'
+  - name: mavenGoals
+    type: string
+    default: 'clean verify'
+  - name: mavenOptions
+    type: string
+    default: '-Xmx1024m'
+  - name: runTests
+    type: boolean
+    default: true
+  # Comma-separated Azure Artifacts feed names (MavenAuthenticate@0).
+  - name: artifactsFeeds
+    type: string
+    default: ''
+  # Comma-separated Maven service connections for external repositories.
+  - name: mavenServiceConnections
+    type: string
+    default: ''
+  - name: publishArtifact
+    type: boolean
+    default: false
+  - name: artifactName
+    type: string
+    default: 'drop'
+  # Minimatch patterns (one per line) of the files to publish.
+  - name: artifactContents
+    type: string
+    default: |
+      **/target/*.jar
+      **/target/*.war
+      !**/target/*-sources.jar
+      !**/target/*-javadoc.jar
+
+steps:
+  - task: JavaToolInstaller@0
+    displayName: 'Select JDK ${{ parameters.javaVersion }}'
+    inputs:
+      versionSpec: '${{ parameters.javaVersion }}'
+      jdkArchitectureOption: 'x64'
+      jdkSourceOption: 'PreInstalled'
+
+  - ${{ if or(ne(parameters.artifactsFeeds, ''), ne(parameters.mavenServiceConnections, '')) }}:
+    - task: MavenAuthenticate@0
+      displayName: 'Authenticate Maven to private feeds'
+      inputs:
+        artifactsFeeds: '${{ parameters.artifactsFeeds }}'
+        mavenServiceConnections: '${{ parameters.mavenServiceConnections }}'
+
+  - task: Cache@2
+    displayName: 'Restore Maven cache'
+    inputs:
+      key: 'maven | "$(Agent.OS)" | **/pom.xml'
+      restoreKeys: |
+        maven | "$(Agent.OS)"
+      path: '$(Pipeline.Workspace)/.m2/repository'
+
+  - task: Maven@4
+    displayName: 'Maven ${{ parameters.mavenGoals }}'
+    inputs:
+      mavenPomFile: '${{ parameters.pomFilePath }}'
+      goals: '${{ parameters.mavenGoals }}'
+      ${{ if eq(parameters.runTests, true) }}:
+        options: '-B -Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository'
+      ${{ else }}:
+        options: '-B -DskipTests -Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository'
+      mavenOptions: '${{ parameters.mavenOptions }}'
+      javaHomeOption: 'Path'
+      jdkDirectory: '$(JAVA_HOME)'
+      publishJUnitResults: ${{ parameters.runTests }}
+      testResultsFiles: '**/surefire-reports/TEST-*.xml'
+
+  - ${{ if eq(parameters.runTests, true) }}:
+    - task: PublishCodeCoverageResults@2
+      displayName: 'Publish JaCoCo coverage'
+      condition: succeededOrFailed()
+      inputs:
+        summaryFileLocation: '**/target/site/jacoco/jacoco.xml'
+        failIfCoverageEmpty: false
+
+  - ${{ if eq(parameters.publishArtifact, true) }}:
+    - task: CopyFiles@2
+      displayName: 'Stage deployable files'
+      inputs:
+        SourceFolder: '$(System.DefaultWorkingDirectory)'
+        Contents: ${{ parameters.artifactContents }}
+        TargetFolder: '$(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}'
+        flattenFolders: true
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish artifact: ${{ parameters.artifactName }}'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}'
+        artifact: '${{ parameters.artifactName }}'

@@ -1,0 +1,70 @@
+# Server-side compile check: asks Azure DevOps to expand the example
+# pipelines against THIS branch of the templates, without running anything
+# (Pipelines "preview" REST API). Catches expression and schema errors the
+# offline validator cannot see.
+#
+# Off by default. To enable, see docs/SETUP.md ("Optional: server-side
+# preview") and set the repository variable ADO_PREVIEW_ENABLED to 'true'.
+name: azure-devops-preview
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Azure DevOps compile preview
+    if: vars.ADO_PREVIEW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: examples/cloud-service/azure-pipelines.yml
+            pipeline_id_var: ADO_CLOUD_PIPELINE_ID
+          - example: examples/onprem-service/azure-pipelines.yml
+            pipeline_id_var: ADO_ONPREM_PIPELINE_ID
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile ${{ matrix.example }} in Azure DevOps
+        env:
+          ADO_ORG_URL: ${{ vars.ADO_ORG_URL }}            # e.g. https://dev.azure.com/my-org
+          ADO_PROJECT: ${{ vars.ADO_PROJECT }}
+          PIPELINE_ID: ${{ vars[matrix.pipeline_id_var] }}
+          ADO_PAT: ${{ secrets.ADO_PAT }}                  # scope: Build (read & execute)
+          EXAMPLE: ${{ matrix.example }}
+          TEMPLATES_REF: ${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
+        run: |
+          set -euo pipefail
+          BODY="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "previewRun": True,
+              "yamlOverride": open(os.environ["EXAMPLE"], encoding="utf-8").read(),
+              "resources": {"repositories": {"templates": {"refName": os.environ["TEMPLATES_REF"]}}},
+          }))
+          PY
+          )"
+          HTTP_CODE="$(curl -sS -o response.json -w '%{http_code}' \
+            -u ":${ADO_PAT}" -H 'Content-Type: application/json' \
+            -X POST "${ADO_ORG_URL}/${ADO_PROJECT}/_apis/pipelines/${PIPELINE_ID}/preview?api-version=7.1" \
+            --data "$BODY")"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error title=Azure DevOps rejected ${EXAMPLE}::$(python3 -c 'import json;print(json.load(open("response.json")).get("message","see log"))')"
+            cat response.json
+            exit 1
+          fi
+          echo "Azure DevOps compiled ${EXAMPLE} successfully against ${TEMPLATES_REF}."
+          python3 -c 'import json;print(json.load(open("response.json"))["finalYaml"])' > expanded.yml
+          echo "Expanded pipeline: $(wc -l < expanded.yml) lines"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expanded-${{ strategy.job-index }}
+          path: expanded.yml
+          if-no-files-found: ignore

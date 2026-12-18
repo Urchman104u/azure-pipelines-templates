@@ -1,0 +1,143 @@
+# =============================================================================
+# templates/steps/build-and-analyze.yml
+#
+# The language build, wrapped in SonarCloud prepare/analyse when Sonar is on.
+# Both orchestrators call this from their PR-validation AND branch-build jobs,
+# so the build logic lives in exactly one place.
+# =============================================================================
+
+parameters:
+  - name: appType
+    type: string
+    values:
+      - 'java'
+      - 'dotnet'
+      - 'frontend'
+  - name: runTests
+    type: boolean
+    default: true
+  - name: publishArtifact
+    type: boolean
+    default: false
+  - name: artifactName
+    type: string
+    default: 'drop'
+
+  # ---- Java ------------------------------------------------------------------
+  - name: javaVersion
+    type: string
+    default: '17'
+  - name: pomFilePath
+    type: string
+    default: 'pom.xml'
+  - name: mavenGoals
+    type: string
+    default: 'clean verify'
+  - name: artifactsFeeds
+    type: string
+    default: ''
+  - name: mavenServiceConnections
+    type: string
+    default: ''
+
+  # ---- .NET ------------------------------------------------------------------
+  - name: dotNetType
+    type: string
+    default: 'core'
+  - name: dotNetVersion
+    type: string
+    default: '8.0.x'
+  - name: solutionPath
+    type: string
+    default: '**/*.sln'
+  - name: zipAfterPublish
+    type: boolean
+    default: false
+
+  # ---- Frontend --------------------------------------------------------------
+  - name: frontendType
+    type: string
+    default: 'react-vite'
+  - name: nodeVersion
+    type: string
+    default: '20.x'
+  - name: frontendWorkingDirectory
+    type: string
+    default: '$(System.DefaultWorkingDirectory)'
+  - name: distFolder
+    type: string
+    default: 'dist'
+
+  # ---- SonarCloud ------------------------------------------------------------
+  - name: enableSonar
+    type: boolean
+    default: false
+  - name: sonarServiceConnection
+    type: string
+    default: ''
+  - name: sonarOrganization
+    type: string
+    default: ''
+  - name: sonarProjectKey
+    type: string
+    default: ''
+  - name: sonarProjectName
+    type: string
+    default: ''
+  - name: sonarExtraProperties
+    type: string
+    default: ''
+
+steps:
+  - ${{ if eq(parameters.enableSonar, true) }}:
+    - template: security-scan.yml
+      parameters:
+        phase: 'sonar-prepare'
+        appType: ${{ parameters.appType }}
+        sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
+        sonarOrganization: ${{ parameters.sonarOrganization }}
+        sonarProjectKey: ${{ parameters.sonarProjectKey }}
+        sonarProjectName: ${{ parameters.sonarProjectName }}
+        sonarExtraProperties: ${{ parameters.sonarExtraProperties }}
+        pomFilePath: ${{ parameters.pomFilePath }}
+
+  - ${{ if eq(parameters.appType, 'java') }}:
+    - template: java-build.yml
+      parameters:
+        javaVersion: ${{ parameters.javaVersion }}
+        pomFilePath: ${{ parameters.pomFilePath }}
+        mavenGoals: ${{ parameters.mavenGoals }}
+        runTests: ${{ parameters.runTests }}
+        artifactsFeeds: ${{ parameters.artifactsFeeds }}
+        mavenServiceConnections: ${{ parameters.mavenServiceConnections }}
+        publishArtifact: ${{ parameters.publishArtifact }}
+        artifactName: ${{ parameters.artifactName }}
+
+  - ${{ if eq(parameters.appType, 'dotnet') }}:
+    - template: dotnet-build.yml
+      parameters:
+        dotNetType: ${{ parameters.dotNetType }}
+        dotNetVersion: ${{ parameters.dotNetVersion }}
+        solutionPath: ${{ parameters.solutionPath }}
+        runTests: ${{ parameters.runTests }}
+        zipAfterPublish: ${{ parameters.zipAfterPublish }}
+        publishArtifact: ${{ parameters.publishArtifact }}
+        artifactName: ${{ parameters.artifactName }}
+
+  - ${{ if eq(parameters.appType, 'frontend') }}:
+    - template: frontend-build.yml
+      parameters:
+        frontendType: ${{ parameters.frontendType }}
+        nodeVersion: ${{ parameters.nodeVersion }}
+        workingDirectory: ${{ parameters.frontendWorkingDirectory }}
+        distFolder: ${{ parameters.distFolder }}
+        runTests: ${{ parameters.runTests }}
+        publishArtifact: ${{ parameters.publishArtifact }}
+        artifactName: ${{ parameters.artifactName }}
+
+  - ${{ if eq(parameters.enableSonar, true) }}:
+    - template: security-scan.yml
+      parameters:
+        phase: 'sonar-analyze'
+        appType: ${{ parameters.appType }}
+        pomFilePath: ${{ parameters.pomFilePath }}

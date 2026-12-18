@@ -1,0 +1,841 @@
+# =============================================================================
+# templates/ci-cloud-workflow.yml
+#
+# CI/CD for containerised services: build -> scan -> sign -> push to Azure
+# Container Registry -> promote through GitOps (Argo CD) to AKS -> verify the
+# rollout -> optionally publish the API to Azure API Management.
+#
+# A service repo's azure-pipelines.yml `extends` this template (see
+# examples/cloud-service/azure-pipelines.yml). Extending, rather than
+# including, means every service runs the same security steps and cannot
+# skip them.
+#
+# DESTINATIONS (decided at compile time from the branch name)
+#   prod     branches listed in prodBranches (default: main, master, prod)
+#   sandbox  every other branch. Each branch gets its OWN namespace and GitOps
+#            folder (<namespace>-<branch>, sandbox/<branch>), so dev, uat and
+#            feature work never overwrite each other.
+#
+# PULL REQUESTS (validation only, nothing is deployed)
+#   every PR             build + unit tests + Sonar + Trivy source scan (gated)
+#   PR -> protected ref  also builds a candidate image, scans it (gated),
+#                        pushes it as pr-<id>-<sha>, optionally signs it, and
+#                        emails the reviewers' mailbox
+#
+# BRANCH BUILDS (stages run in this order)
+#   Build           build, test, scan, docker build, image scan, push, sign
+#   PrepareCluster  check RBAC in the namespace and apply the app ConfigMap
+#   Promote         commit the new image DIGEST to the GitOps repo
+#                   (a deployment job, so Azure DevOps approvals can gate prod)
+#   VerifyRollout   wait for Argo CD to apply that digest, then rollout status
+#   SyncApim        (optional) import the live OpenAPI spec into APIM
+# =============================================================================
+
+parameters:
+  # ---- Service identity ------------------------------------------------------
+  - name: serviceName
+    type: string
+  - name: imageRepository
+    type: string
+  - name: k8sDeploymentName
+    type: string
+  - name: k8sServiceName
+    type: string
+    default: ''
+  - name: k8sServicePort
+    type: string
+    default: '80'
+
+  # ---- Language build ----------------------------------------------------------
+  # 'container-only' skips the language build: the Dockerfile is a
+  # self-contained multi-stage build.
+  - name: appType
+    type: string
+    default: 'container-only'
+    values:
+      - 'java'
+      - 'dotnet'
+      - 'frontend'
+      - 'container-only'
+  - name: runTests
+    type: boolean
+    default: true
+  - name: javaVersion
+    type: string
+    default: '17'
+  - name: pomFilePath
+    type: string
+    default: 'pom.xml'
+  - name: dotNetVersion
+    type: string
+    default: '8.0.x'
+  - name: solutionPath
+    type: string
+    default: '**/*.sln'
+  - name: frontendType
+    type: string
+    default: 'react-vite'
+  - name: nodeVersion
+    type: string
+    default: '20.x'
+
+  # ---- Container image ---------------------------------------------------------
+  - name: containerRegistry       # ACR name, without .azurecr.io
+    type: string
+  - name: dockerfilePath
+    type: string
+    default: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: buildContext
+    type: string
+    default: '$(Build.SourcesDirectory)'
+  - name: signImages
+    type: boolean
+    default: false
+  - name: cosignVersion
+    type: string
+    default: '2.6.6'
+  - name: trivyVersion
+    type: string
+    default: '0.72.0'
+
+  # ---- Agents --------------------------------------------------------------------
+  # Private AKS clusters are only reachable from inside their network, so
+  # name a self-hosted pool there. Empty = Microsoft-hosted ubuntu-latest.
+  - name: agentPool
+    type: string
+    default: ''
+
+  # ---- Branch policy -----------------------------------------------------------
+  - name: prodBranches
+    type: object
+    default:
+      - main
+      - master
+      - prod
+  # Branch builds on these branches enforce the Trivy gate.
+  - name: securityGateBranches
+    type: object
+    default:
+      - main
+      - master
+      - prod
+  # PRs into these refs get the candidate-image job and the email notice.
+  # Comma-separated, no spaces.
+  - name: protectedPrTargets
+    type: string
+    default: 'refs/heads/main,refs/heads/master,refs/heads/prod'
+
+  # ---- GitOps --------------------------------------------------------------------
+  # Alias of a `resources.repositories` entry declared by the consuming pipeline.
+  - name: gitOpsRepoAlias
+    type: string
+    default: 'gitops'
+  - name: gitOpsBranch
+    type: string
+    default: 'main'
+  # Manifests live at <root>/<serviceName>/<prod | sandbox/<branch>>/deployment.yaml
+  - name: gitOpsManifestRoot
+    type: string
+    default: 'apps'
+  - name: rolloutTimeoutSeconds
+    type: number
+    default: 300
+
+  # ---- Runtime configuration -----------------------------------------------------
+  # Non-secret settings written to a ConfigMap named <serviceName>-config.
+  # Keys must be valid environment-variable names. Secrets belong in Key Vault
+  # (Secrets Store CSI driver), never here.
+  - name: appConfig
+    type: object
+    default: {}
+
+  # ---- API Management ------------------------------------------------------------
+  - name: includeApimSync
+    type: boolean
+    default: false
+  - name: apimApiId
+    type: string
+    default: ''
+  - name: apimApiPath
+    type: string
+    default: ''
+  - name: apimApiDisplayName
+    type: string
+    default: ''
+  - name: openApiPath
+    type: string
+    default: '/v3/api-docs'
+
+  # ---- SonarCloud --------------------------------------------------------------
+  - name: enableSonar
+    type: boolean
+    default: false
+  - name: sonarServiceConnection
+    type: string
+    default: ''
+  - name: sonarOrganization
+    type: string
+    default: ''
+  - name: sonarProjectKey
+    type: string
+    default: ''
+  - name: sonarProjectName
+    type: string
+    default: ''
+
+  # ---- PR email notice -----------------------------------------------------------
+  - name: enablePrNotify
+    type: boolean
+    default: false
+  - name: notifyEmail
+    type: string
+    default: ''
+  - name: smtpHost
+    type: string
+    default: ''
+  - name: smtpPort
+    type: string
+    default: '587'
+  - name: smtpFromAddress
+    type: string
+    default: ''
+  - name: smtpUsernameSecret
+    type: string
+    default: ''
+  - name: smtpPasswordSecret
+    type: string
+    default: ''
+
+  # ---- The two destinations --------------------------------------------------------
+  # sandbox.namespace is a PREFIX: the real namespace is <prefix>-<branch>.
+  - name: sandbox
+    type: object
+    default:
+      armServiceConnection: 'azure-nonprod'
+      apimServiceConnection: 'azure-nonprod'
+      adoEnvironment: 'aks-sandbox'
+      aksClusterName: 'aks-nonprod'
+      aksResourceGroup: 'rg-aks-nonprod'
+      namespace: 'sandbox'
+      keyVaultName: 'kv-signing-nonprod'
+      cosignKeyName: 'cosign-nonprod'
+      apimInstanceName: 'apim-nonprod'
+      apimResourceGroup: 'rg-apim-nonprod'
+  - name: prod
+    type: object
+    default:
+      armServiceConnection: 'azure-prod'
+      apimServiceConnection: 'azure-prod'
+      adoEnvironment: 'aks-prod'
+      aksClusterName: 'aks-prod'
+      aksResourceGroup: 'rg-aks-prod'
+      namespace: 'prod'
+      keyVaultName: 'kv-signing-prod'
+      cosignKeyName: 'cosign-prod'
+      apimInstanceName: 'apim-prod'
+      apimResourceGroup: 'rg-apim-prod'
+
+variables:
+  - name: imageTag
+    value: '$(Build.BuildId)'
+  - name: imageName
+    value: '${{ lower(parameters.containerRegistry) }}.azurecr.io/${{ parameters.imageRepository }}'
+
+  # Resolve the destination ONCE, at compile time, from the branch name.
+  - ${{ if containsValue(parameters.prodBranches, variables['Build.SourceBranchName']) }}:
+    - name: destinationName
+      value: 'prod'
+    - name: armServiceConnection
+      value: '${{ parameters.prod.armServiceConnection }}'
+    - name: apimServiceConnection
+      value: '${{ parameters.prod.apimServiceConnection }}'
+    - name: aksClusterName
+      value: '${{ parameters.prod.aksClusterName }}'
+    - name: aksResourceGroup
+      value: '${{ parameters.prod.aksResourceGroup }}'
+    - name: aksNamespace
+      value: '${{ parameters.prod.namespace }}'
+    - name: keyVaultName
+      value: '${{ parameters.prod.keyVaultName }}'
+    - name: cosignKeyName
+      value: '${{ parameters.prod.cosignKeyName }}'
+    - name: apimInstanceName
+      value: '${{ parameters.prod.apimInstanceName }}'
+    - name: apimResourceGroup
+      value: '${{ parameters.prod.apimResourceGroup }}'
+    - name: gitOpsFolder
+      value: 'prod'
+  - ${{ else }}:
+    - name: destinationName
+      value: 'sandbox'
+    - name: armServiceConnection
+      value: '${{ parameters.sandbox.armServiceConnection }}'
+    - name: apimServiceConnection
+      value: '${{ parameters.sandbox.apimServiceConnection }}'
+    - name: aksClusterName
+      value: '${{ parameters.sandbox.aksClusterName }}'
+    - name: aksResourceGroup
+      value: '${{ parameters.sandbox.aksResourceGroup }}'
+    - name: aksNamespace
+      value: '${{ parameters.sandbox.namespace }}-${{ lower(variables[''Build.SourceBranchName'']) }}'
+    - name: keyVaultName
+      value: '${{ parameters.sandbox.keyVaultName }}'
+    - name: cosignKeyName
+      value: '${{ parameters.sandbox.cosignKeyName }}'
+    - name: apimInstanceName
+      value: '${{ parameters.sandbox.apimInstanceName }}'
+    - name: apimResourceGroup
+      value: '${{ parameters.sandbox.apimResourceGroup }}'
+    - name: gitOpsFolder
+      value: 'sandbox/${{ lower(variables[''Build.SourceBranchName'']) }}'
+
+  - name: gitOpsManifestPath
+    value: '${{ parameters.gitOpsManifestRoot }}/${{ parameters.serviceName }}/$(gitOpsFolder)/deployment.yaml'
+
+stages:
+  # ===========================================================================
+  # PR VALIDATION
+  # ===========================================================================
+  - stage: Validate
+    displayName: 'PR validation'
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: BuildTestScan
+        displayName: 'Build, test, Sonar, Trivy source scan'
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            fetchDepth: 0   # Sonar needs history for new-code detection
+
+          - ${{ if ne(parameters.appType, 'container-only') }}:
+            - template: steps/build-and-analyze.yml
+              parameters:
+                appType: ${{ parameters.appType }}
+                runTests: ${{ parameters.runTests }}
+                javaVersion: ${{ parameters.javaVersion }}
+                pomFilePath: ${{ parameters.pomFilePath }}
+                dotNetVersion: ${{ parameters.dotNetVersion }}
+                solutionPath: ${{ parameters.solutionPath }}
+                frontendType: ${{ parameters.frontendType }}
+                nodeVersion: ${{ parameters.nodeVersion }}
+                enableSonar: ${{ parameters.enableSonar }}
+                sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
+                sonarOrganization: ${{ parameters.sonarOrganization }}
+                sonarProjectKey: ${{ parameters.sonarProjectKey }}
+                sonarProjectName: ${{ parameters.sonarProjectName }}
+
+          - template: steps/security-scan.yml
+            parameters:
+              phase: 'source-scan'
+              trivyVersion: ${{ parameters.trivyVersion }}
+              enforce: true   # every PR is gated on critical, fixable findings
+
+      - job: CandidateImage
+        displayName: 'Candidate image: build, scan, push, sign, notify'
+        dependsOn: BuildTestScan
+        condition: |
+          and(
+            succeeded(),
+            contains(',${{ parameters.protectedPrTargets }},', format(',{0},', variables['System.PullRequest.TargetBranch']))
+          )
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Build candidate image'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                PR_NUMBER="${SYSTEM_PULLREQUEST_PULLREQUESTNUMBER:-${SYSTEM_PULLREQUEST_PULLREQUESTID}}"
+                CANDIDATE_TAG="pr-${PR_NUMBER}-${BUILD_SOURCEVERSION:0:8}"
+                az acr login --name "$REGISTRY"
+                docker build \
+                  --label "org.opencontainers.image.revision=${BUILD_SOURCEVERSION}" \
+                  --label "org.opencontainers.image.source=${BUILD_REPOSITORY_URI}" \
+                  -t "${IMAGE_NAME}:${CANDIDATE_TAG}" \
+                  -f "$DOCKERFILE" "$CONTEXT"
+                echo "##vso[task.setvariable variable=CANDIDATE_TAG]${CANDIDATE_TAG}"
+            env:
+              REGISTRY: ${{ parameters.containerRegistry }}
+              IMAGE_NAME: $(imageName)
+              DOCKERFILE: ${{ parameters.dockerfilePath }}
+              CONTEXT: ${{ parameters.buildContext }}
+
+          - template: steps/security-scan.yml
+            parameters:
+              phase: 'image-scan'
+              imageRef: '$(imageName):$(CANDIDATE_TAG)'
+              trivyVersion: ${{ parameters.trivyVersion }}
+              enforce: true   # candidates for protected branches are always gated
+
+          - task: AzureCLI@2
+            name: PushCandidate
+            displayName: 'Push candidate image'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az acr login --name "$REGISTRY"
+                docker push "${IMAGE_NAME}:${CANDIDATE_TAG}"
+                DIGEST="$(az acr repository show --name "$REGISTRY" --image "${REPOSITORY}:${CANDIDATE_TAG}" --query digest -o tsv)"
+                echo "Pushed ${IMAGE_NAME}:${CANDIDATE_TAG} (${DIGEST})"
+                echo "##vso[task.setvariable variable=CANDIDATE_REF]${IMAGE_NAME}@${DIGEST}"
+            env:
+              REGISTRY: ${{ parameters.containerRegistry }}
+              REPOSITORY: ${{ parameters.imageRepository }}
+              IMAGE_NAME: $(imageName)
+
+          - ${{ if eq(parameters.signImages, true) }}:
+            - template: steps/image-sign.yml
+              parameters:
+                imageRef: '$(CANDIDATE_REF)'
+                azureSubscription: '$(armServiceConnection)'
+                keyVaultName: '$(keyVaultName)'
+                keyName: '$(cosignKeyName)'
+                cosignVersion: ${{ parameters.cosignVersion }}
+
+          - ${{ if eq(parameters.enablePrNotify, true) }}:
+            - template: steps/pr-notify.yml
+              parameters:
+                serviceName: ${{ parameters.serviceName }}
+                notifyEmail: ${{ parameters.notifyEmail }}
+                smtpHost: ${{ parameters.smtpHost }}
+                smtpPort: ${{ parameters.smtpPort }}
+                smtpFromAddress: ${{ parameters.smtpFromAddress }}
+                smtpUsernameSecret: ${{ parameters.smtpUsernameSecret }}
+                smtpPasswordSecret: ${{ parameters.smtpPasswordSecret }}
+                targetBranch: '$(System.PullRequest.TargetBranch)'
+                prUrl: '$(System.PullRequest.SourceRepositoryURI)/pull/$(System.PullRequest.PullRequestNumber)'
+
+  # ===========================================================================
+  # BRANCH BUILD: build, test, scan, image, push, sign
+  # ===========================================================================
+  - stage: Build
+    displayName: 'Build, scan, sign and push ($(destinationName))'
+    condition: ne(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: BuildScanSignPush
+        displayName: 'Build, test, scan, sign and push'
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - bash: |
+              echo "Branch '${BUILD_SOURCEBRANCHNAME}' resolves to: $(destinationName)"
+              echo "  AKS cluster     : $(aksClusterName) ($(aksResourceGroup))"
+              echo "  Namespace       : $(aksNamespace)"
+              echo "  Service conn.   : $(armServiceConnection)"
+              echo "  GitOps manifest : $(gitOpsManifestPath)"
+              echo "  Image           : $(imageName):$(imageTag)"
+            displayName: 'Show resolved destination'
+
+          - ${{ if ne(parameters.appType, 'container-only') }}:
+            - template: steps/build-and-analyze.yml
+              parameters:
+                appType: ${{ parameters.appType }}
+                runTests: ${{ parameters.runTests }}
+                javaVersion: ${{ parameters.javaVersion }}
+                pomFilePath: ${{ parameters.pomFilePath }}
+                dotNetVersion: ${{ parameters.dotNetVersion }}
+                solutionPath: ${{ parameters.solutionPath }}
+                frontendType: ${{ parameters.frontendType }}
+                nodeVersion: ${{ parameters.nodeVersion }}
+                enableSonar: ${{ parameters.enableSonar }}
+                sonarServiceConnection: ${{ parameters.sonarServiceConnection }}
+                sonarOrganization: ${{ parameters.sonarOrganization }}
+                sonarProjectKey: ${{ parameters.sonarProjectKey }}
+                sonarProjectName: ${{ parameters.sonarProjectName }}
+
+          - template: steps/security-scan.yml
+            parameters:
+              phase: 'source-scan'
+              trivyVersion: ${{ parameters.trivyVersion }}
+              enforce: ${{ containsValue(parameters.securityGateBranches, variables['Build.SourceBranchName']) }}
+
+          - task: AzureCLI@2
+            displayName: 'Build image'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az acr login --name "$REGISTRY"
+                docker build \
+                  --label "org.opencontainers.image.revision=${BUILD_SOURCEVERSION}" \
+                  --label "org.opencontainers.image.source=${BUILD_REPOSITORY_URI}" \
+                  -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+                  -f "$DOCKERFILE" "$CONTEXT"
+            env:
+              REGISTRY: ${{ parameters.containerRegistry }}
+              IMAGE_NAME: $(imageName)
+              IMAGE_TAG: $(imageTag)
+              DOCKERFILE: ${{ parameters.dockerfilePath }}
+              CONTEXT: ${{ parameters.buildContext }}
+
+          - template: steps/security-scan.yml
+            parameters:
+              phase: 'image-scan'
+              imageRef: '$(imageName):$(imageTag)'
+              trivyVersion: ${{ parameters.trivyVersion }}
+              enforce: ${{ containsValue(parameters.securityGateBranches, variables['Build.SourceBranchName']) }}
+
+          - task: AzureCLI@2
+            name: PushImage
+            displayName: 'Push image to ACR'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az acr login --name "$REGISTRY"
+                docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+                DIGEST="$(az acr repository show --name "$REGISTRY" --image "${REPOSITORY}:${IMAGE_TAG}" --query digest -o tsv)"
+                if [ -z "$DIGEST" ]; then
+                  echo "##[error]Could not resolve a digest for ${REPOSITORY}:${IMAGE_TAG}."
+                  exit 1
+                fi
+                echo "Pushed ${IMAGE_NAME}:${IMAGE_TAG} (${DIGEST})"
+                # Same-job steps use IMAGE_REF; later stages read the output variable.
+                echo "##vso[task.setvariable variable=IMAGE_REF]${IMAGE_NAME}@${DIGEST}"
+                echo "##vso[task.setvariable variable=IMAGE_DIGEST;isOutput=true]${DIGEST}"
+            env:
+              REGISTRY: ${{ parameters.containerRegistry }}
+              REPOSITORY: ${{ parameters.imageRepository }}
+              IMAGE_NAME: $(imageName)
+              IMAGE_TAG: $(imageTag)
+
+          # Sign by DIGEST, never by tag: what is signed is exactly what was
+          # scanned, and exactly what GitOps will pin the cluster to.
+          - ${{ if eq(parameters.signImages, true) }}:
+            - template: steps/image-sign.yml
+              parameters:
+                imageRef: '$(IMAGE_REF)'
+                azureSubscription: '$(armServiceConnection)'
+                keyVaultName: '$(keyVaultName)'
+                keyName: '$(cosignKeyName)'
+                cosignVersion: ${{ parameters.cosignVersion }}
+
+  # ===========================================================================
+  # PREPARE CLUSTER: RBAC pre-flight + ConfigMap
+  # ===========================================================================
+  - stage: PrepareCluster
+    displayName: 'Prepare namespace $(aksNamespace)'
+    dependsOn: Build
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: NamespaceConfig
+        displayName: 'Check permissions and apply ConfigMap'
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: none
+
+          - task: AzureCLI@2
+            displayName: 'kubectl: pre-flight checks and ConfigMap'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az aks get-credentials --resource-group "$AKS_RG" --name "$AKS_NAME" --overwrite-existing
+                # Entra ID-enabled clusters need kubelogin to reuse the az login.
+                if command -v kubelogin >/dev/null 2>&1; then
+                  kubelogin convert-kubeconfig -l azurecli
+                fi
+
+                if ! kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
+                  echo "##[error]Namespace '${NAMESPACE}' does not exist. Create it (platform team / GitOps) before deploying this branch."
+                  exit 1
+                fi
+
+                # Fail early with a clear message instead of a cryptic error later.
+                for CHECK in "get deployments" "create configmaps" "patch configmaps"; do
+                  # shellcheck disable=SC2086
+                  if [ "$(kubectl auth can-i $CHECK --namespace "$NAMESPACE")" != "yes" ]; then
+                    echo "##[error]The service connection identity cannot '${CHECK}' in '${NAMESPACE}'."
+                    exit 1
+                  fi
+                done
+                echo "RBAC pre-flight passed."
+
+                # Every CFG_* variable becomes a ConfigMap key.
+                LITERALS=()
+                while IFS='=' read -r NAME VALUE; do
+                  LITERALS+=(--from-literal="${NAME#CFG_}=${VALUE}")
+                done < <(env | grep '^CFG_' || true)
+
+                CONFIGMAP="${SERVICE_NAME}-config"
+                kubectl create configmap "$CONFIGMAP" \
+                  --namespace "$NAMESPACE" \
+                  --from-literal=ENVIRONMENT="$DESTINATION" \
+                  "${LITERALS[@]}" \
+                  --dry-run=client -o yaml | kubectl apply -f -
+                echo "ConfigMap '${CONFIGMAP}' applied with $(( ${#LITERALS[@]} + 1 )) key(s)."
+            env:
+              AKS_RG: $(aksResourceGroup)
+              AKS_NAME: $(aksClusterName)
+              NAMESPACE: $(aksNamespace)
+              DESTINATION: $(destinationName)
+              SERVICE_NAME: ${{ parameters.serviceName }}
+              ${{ each setting in parameters.appConfig }}:
+                CFG_${{ setting.key }}: ${{ setting.value }}
+
+  # ===========================================================================
+  # PROMOTE: write the new digest into the GitOps repo (Argo CD deploys it)
+  # ===========================================================================
+  - stage: Promote
+    displayName: 'Promote to $(destinationName) via GitOps'
+    dependsOn:
+      - Build
+      - PrepareCluster
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      # A deployment job targets an Azure DevOps Environment, so approvals
+      # and checks configured on that environment (e.g. aks-prod) gate this
+      # commit, and the environment keeps a deployment history.
+      - deployment: UpdateManifest
+        displayName: 'Commit image digest to GitOps repo'
+        ${{ if containsValue(parameters.prodBranches, variables['Build.SourceBranchName']) }}:
+          environment: ${{ parameters.prod.adoEnvironment }}
+        ${{ else }}:
+          environment: ${{ parameters.sandbox.adoEnvironment }}
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        variables:
+          imageDigest: $[ stageDependencies.Build.BuildScanSignPush.outputs['PushImage.IMAGE_DIGEST'] ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+
+                - checkout: ${{ parameters.gitOpsRepoAlias }}
+                  persistCredentials: true
+                  clean: true
+
+                - bash: |
+                    set -euo pipefail
+                    if [ -z "$IMAGE_DIGEST" ]; then
+                      echo "##[error]No image digest was passed from the Build stage."
+                      exit 1
+                    fi
+                    if [ ! -f "$MANIFEST" ]; then
+                      echo "##[error]GitOps manifest not found: ${MANIFEST}"
+                      echo "##[error]Expected layout: <root>/<service>/<prod | sandbox/<branch>>/deployment.yaml"
+                      exit 1
+                    fi
+
+                    git fetch origin "$GITOPS_BRANCH"
+                    git checkout -B "$GITOPS_BRANCH" "origin/${GITOPS_BRANCH}"
+
+                    NEW_REF="${IMAGE_NAME}@${IMAGE_DIGEST}"
+                    ESCAPED_NAME="$(printf '%s' "$IMAGE_NAME" | sed 's/[.]/\\./g')"
+                    echo "Before: $(grep -E 'image:' "$MANIFEST" | head -n1)"
+                    # Replace a tag (:x) or a previous digest (@sha256:x) for THIS image only.
+                    sed -i -E "s#(image:[[:space:]]*)${ESCAPED_NAME}(:[^[:space:]]+|@sha256:[a-f0-9]+)#\1${NEW_REF}#" "$MANIFEST"
+                    echo "After:  $(grep -E 'image:' "$MANIFEST" | head -n1)"
+
+                    git config user.name "Azure Pipelines"
+                    git config user.email "pipelines@noreply.local"
+                    git add "$MANIFEST"
+                    if git diff --cached --quiet; then
+                      echo "##[warning]Manifest already points at ${NEW_REF}; nothing to commit."
+                      exit 0
+                    fi
+
+                    # [skip ci] stops GitHub-hosted pipelines from re-triggering;
+                    # ***NO_CI*** does the same for Azure Repos.
+                    git commit -m "chore(${SERVICE_NAME}): deploy ${IMAGE_TAG} to ${DESTINATION} [skip ci] ***NO_CI***"
+
+                    # Several services push to the same repo: rebase and retry.
+                    for ATTEMPT in 1 2 3 4 5; do
+                      if git push origin "HEAD:${GITOPS_BRANCH}"; then
+                        echo "GitOps repo updated."
+                        exit 0
+                      fi
+                      echo "##[warning]Push rejected (attempt ${ATTEMPT}/5); rebasing on the latest ${GITOPS_BRANCH}..."
+                      git pull --rebase origin "$GITOPS_BRANCH"
+                      sleep $(( (RANDOM % 5) + 2 ))
+                    done
+                    echo "##[error]Could not push to the GitOps repo after 5 attempts."
+                    exit 1
+                  displayName: 'Pin deployment.yaml to the new digest'
+                  workingDirectory: '$(Build.SourcesDirectory)'
+                  env:
+                    IMAGE_DIGEST: $(imageDigest)
+                    IMAGE_NAME: $(imageName)
+                    IMAGE_TAG: $(imageTag)
+                    MANIFEST: $(gitOpsManifestPath)
+                    GITOPS_BRANCH: ${{ parameters.gitOpsBranch }}
+                    SERVICE_NAME: ${{ parameters.serviceName }}
+                    DESTINATION: $(destinationName)
+
+  # ===========================================================================
+  # VERIFY ROLLOUT: did Argo CD actually apply the digest, and is it healthy?
+  # ===========================================================================
+  - stage: VerifyRollout
+    displayName: 'Verify rollout in $(aksNamespace)'
+    dependsOn:
+      - Build
+      - Promote
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: WaitForArgo
+        displayName: 'Wait for Argo CD sync and rollout'
+        pool:
+          ${{ if ne(parameters.agentPool, '') }}:
+            name: ${{ parameters.agentPool }}
+          ${{ else }}:
+            vmImage: 'ubuntu-latest'
+        variables:
+          imageDigest: $[ stageDependencies.Build.BuildScanSignPush.outputs['PushImage.IMAGE_DIGEST'] ]
+        steps:
+          - checkout: none
+
+          - task: AzureCLI@2
+            displayName: 'kubectl: wait for digest and rollout'
+            inputs:
+              azureSubscription: '$(armServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az aks get-credentials --resource-group "$AKS_RG" --name "$AKS_NAME" --overwrite-existing
+                if command -v kubelogin >/dev/null 2>&1; then
+                  kubelogin convert-kubeconfig -l azurecli
+                fi
+
+                DEADLINE=$(( SECONDS + TIMEOUT ))
+                until [ "$SECONDS" -ge "$DEADLINE" ]; do
+                  CURRENT="$(kubectl get deployment "$DEPLOYMENT" -n "$NAMESPACE" \
+                    -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+                  if [[ "$CURRENT" == *"$IMAGE_DIGEST"* ]]; then
+                    echo "Argo CD has applied ${IMAGE_DIGEST}."
+                    break
+                  fi
+                  echo "Waiting for Argo CD... current image: ${CURRENT:-<deployment not found yet>}"
+                  sleep 10
+                done
+                if [[ "${CURRENT:-}" != *"$IMAGE_DIGEST"* ]]; then
+                  echo "##[error]Argo CD did not apply ${IMAGE_DIGEST} within ${TIMEOUT}s. Check the Argo CD application for sync errors."
+                  exit 1
+                fi
+
+                kubectl rollout status "deployment/${DEPLOYMENT}" -n "$NAMESPACE" --timeout="${TIMEOUT}s"
+                echo "Rollout complete."
+            env:
+              AKS_RG: $(aksResourceGroup)
+              AKS_NAME: $(aksClusterName)
+              NAMESPACE: $(aksNamespace)
+              DEPLOYMENT: ${{ parameters.k8sDeploymentName }}
+              IMAGE_DIGEST: $(imageDigest)
+              TIMEOUT: ${{ parameters.rolloutTimeoutSeconds }}
+
+  # ===========================================================================
+  # SYNC APIM (optional): import the live OpenAPI spec into API Management
+  # ===========================================================================
+  - ${{ if eq(parameters.includeApimSync, true) }}:
+    - stage: SyncApim
+      displayName: 'Publish API to APIM ($(destinationName))'
+      dependsOn: VerifyRollout
+      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+      jobs:
+        - job: ImportOpenApi
+          displayName: 'Import OpenAPI spec into APIM'
+          pool:
+            ${{ if ne(parameters.agentPool, '') }}:
+              name: ${{ parameters.agentPool }}
+            ${{ else }}:
+              vmImage: 'ubuntu-latest'
+          steps:
+            - checkout: none
+
+            - task: AzureCLI@2
+              displayName: 'Resolve internal load balancer IP'
+              inputs:
+                azureSubscription: '$(armServiceConnection)'
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  az aks get-credentials --resource-group "$AKS_RG" --name "$AKS_NAME" --overwrite-existing
+                  if command -v kubelogin >/dev/null 2>&1; then
+                    kubelogin convert-kubeconfig -l azurecli
+                  fi
+                  LB_IP="$(kubectl get svc "$SERVICE" -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+                  if [ -z "$LB_IP" ]; then
+                    echo "##[error]Service '${SERVICE}' has no internal load balancer IP yet."
+                    exit 1
+                  fi
+                  echo "Internal LB IP: ${LB_IP}"
+                  echo "##vso[task.setvariable variable=BACKEND_IP]${LB_IP}"
+              env:
+                AKS_RG: $(aksResourceGroup)
+                AKS_NAME: $(aksClusterName)
+                NAMESPACE: $(aksNamespace)
+                ${{ if ne(parameters.k8sServiceName, '') }}:
+                  SERVICE: ${{ parameters.k8sServiceName }}
+                ${{ else }}:
+                  SERVICE: ${{ parameters.k8sDeploymentName }}
+
+            - task: AzureCLI@2
+              displayName: 'Import OpenAPI spec into APIM'
+              inputs:
+                azureSubscription: '$(apimServiceConnection)'
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  BACKEND="http://${BACKEND_IP}:${SERVICE_PORT}"
+                  SPEC="${AGENT_TEMPDIRECTORY}/openapi.json"
+                  curl -sSf --retry 5 --retry-delay 5 --retry-all-errors "${BACKEND}${OPENAPI_PATH}" -o "$SPEC"
+                  python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$SPEC"
+
+                  az apim api import \
+                    --resource-group "$APIM_RG" \
+                    --service-name "$APIM_NAME" \
+                    --api-id "$API_ID" \
+                    --path "$API_PATH" \
+                    --display-name "$API_DISPLAY_NAME" \
+                    --specification-format OpenApiJson \
+                    --specification-path "$SPEC" \
+                    --service-url "$BACKEND" \
+                    --protocols https
+                  echo "APIM API '${API_ID}' now points at ${BACKEND}."
+              env:
+                BACKEND_IP: $(BACKEND_IP)
+                SERVICE_PORT: ${{ parameters.k8sServicePort }}
+                OPENAPI_PATH: ${{ parameters.openApiPath }}
+                APIM_RG: $(apimResourceGroup)
+                APIM_NAME: $(apimInstanceName)
+                API_ID: ${{ parameters.apimApiId }}
+                API_PATH: ${{ parameters.apimApiPath }}
+                API_DISPLAY_NAME: ${{ parameters.apimApiDisplayName }}

@@ -1,0 +1,149 @@
+# =============================================================================
+# templates/steps/dotnet-build.yml
+#
+# Build, test and publish a .NET application.
+#
+#   dotNetType: 'core'      -> .NET 6/8/9+ with the dotnet CLI (Linux or Windows)
+#   dotNetType: 'framework' -> .NET Framework 4.x with NuGet + MSBuild
+#                              (needs a Windows agent: windows-latest or a
+#                              self-hosted Windows pool)
+#
+# The published output lands at the ROOT of the artifact (no wrapper folder),
+# so a deployment can mirror it straight into an IIS physical path.
+# =============================================================================
+
+parameters:
+  - name: dotNetType
+    type: string
+    default: 'core'
+    values:
+      - 'core'
+      - 'framework'
+  - name: dotNetVersion
+    type: string
+    default: '8.0.x'
+  - name: solutionPath
+    type: string
+    default: '**/*.sln'
+  - name: buildConfiguration
+    type: string
+    default: 'Release'
+  - name: runTests
+    type: boolean
+    default: true
+  # false = loose files (recommended for IIS mirroring), true = one ZIP.
+  - name: zipAfterPublish
+    type: boolean
+    default: false
+  - name: publishArtifact
+    type: boolean
+    default: true
+  - name: artifactName
+    type: string
+    default: 'drop'
+
+steps:
+  # ---------------------------------------------------------------------------
+  # Modern .NET
+  # ---------------------------------------------------------------------------
+  - ${{ if eq(parameters.dotNetType, 'core') }}:
+    - task: UseDotNet@2
+      displayName: 'Install .NET SDK ${{ parameters.dotNetVersion }}'
+      inputs:
+        packageType: 'sdk'
+        version: '${{ parameters.dotNetVersion }}'
+
+    - task: DotNetCoreCLI@2
+      displayName: 'dotnet restore'
+      inputs:
+        command: 'restore'
+        projects: '${{ parameters.solutionPath }}'
+
+    - task: DotNetCoreCLI@2
+      displayName: 'dotnet build'
+      inputs:
+        command: 'build'
+        projects: '${{ parameters.solutionPath }}'
+        arguments: '--configuration ${{ parameters.buildConfiguration }} --no-restore'
+
+    - ${{ if eq(parameters.runTests, true) }}:
+      - task: DotNetCoreCLI@2
+        displayName: 'dotnet test'
+        inputs:
+          command: 'test'
+          projects: '${{ parameters.solutionPath }}'
+          arguments: '--configuration ${{ parameters.buildConfiguration }} --no-build --collect "XPlat Code Coverage"'
+          publishTestResults: true
+
+      - task: PublishCodeCoverageResults@2
+        displayName: 'Publish code coverage'
+        condition: succeededOrFailed()
+        inputs:
+          summaryFileLocation: '$(Agent.TempDirectory)/**/coverage.cobertura.xml'
+          failIfCoverageEmpty: false
+
+    - task: DotNetCoreCLI@2
+      displayName: 'dotnet publish'
+      inputs:
+        command: 'publish'
+        publishWebProjects: true
+        arguments: '--configuration ${{ parameters.buildConfiguration }} --output $(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}'
+        zipAfterPublish: ${{ parameters.zipAfterPublish }}
+        # false keeps files at the artifact root instead of a per-project
+        # sub-folder. Assumes one web project per pipeline.
+        modifyOutputPath: false
+
+  # ---------------------------------------------------------------------------
+  # .NET Framework 4.x (Windows only)
+  # ---------------------------------------------------------------------------
+  - ${{ if eq(parameters.dotNetType, 'framework') }}:
+    - task: NuGetToolInstaller@1
+      displayName: 'Install NuGet'
+
+    - task: NuGetCommand@2
+      displayName: 'NuGet restore'
+      inputs:
+        command: 'restore'
+        restoreSolution: '${{ parameters.solutionPath }}'
+
+    - task: VSBuild@1
+      displayName: 'MSBuild + file-system publish'
+      inputs:
+        solution: '${{ parameters.solutionPath }}'
+        configuration: '${{ parameters.buildConfiguration }}'
+        msbuildArgs: >-
+          /p:DeployOnBuild=true
+          /p:WebPublishMethod=FileSystem
+          /p:PublishUrl="$(Build.ArtifactStagingDirectory)\${{ parameters.artifactName }}"
+          /p:DeleteExistingFiles=true
+
+    - ${{ if eq(parameters.runTests, true) }}:
+      - task: VSTest@2
+        displayName: 'Run unit tests (VSTest)'
+        inputs:
+          testSelector: 'testAssemblies'
+          testAssemblyVer2: |
+            **\*Tests*.dll
+            !**\obj\**
+            !**\*TestAdapter*.dll
+          configuration: '${{ parameters.buildConfiguration }}'
+          codeCoverageEnabled: true
+
+    - ${{ if eq(parameters.zipAfterPublish, true) }}:
+      - task: ArchiveFiles@2
+        displayName: 'Zip published output'
+        inputs:
+          rootFolderOrFile: '$(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}'
+          includeRootFolder: false
+          archiveFile: '$(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}/app.zip'
+          replaceExistingArchive: true
+
+  # ---------------------------------------------------------------------------
+  # Publish
+  # ---------------------------------------------------------------------------
+  - ${{ if eq(parameters.publishArtifact, true) }}:
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish artifact: ${{ parameters.artifactName }}'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/${{ parameters.artifactName }}'
+        artifact: '${{ parameters.artifactName }}'

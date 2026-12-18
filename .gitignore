@@ -1,0 +1,9 @@
+build/
+__pycache__/
+*.pyc
+.venv/
+expanded.yml
+response.json
+.vscode/
+.idea/
+.DS_Store

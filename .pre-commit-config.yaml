@@ -1,0 +1,14 @@
+repos:
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.37.1
+    hooks:
+      - id: yamllint
+  - repo: local
+    hooks:
+      - id: validate-templates
+        name: Validate Azure Pipelines templates
+        entry: python tests/validate_templates.py
+        language: python
+        additional_dependencies: [pyyaml]
+        pass_filenames: false
+        files: ^(templates|examples)/

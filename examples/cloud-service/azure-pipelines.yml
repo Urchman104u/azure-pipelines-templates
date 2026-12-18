@@ -1,0 +1,105 @@
+# =============================================================================
+# Example: a Java 21 Spring Boot API deployed to AKS through GitOps.
+# This file lives in the SERVICE repo; the logic lives in the templates repo.
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - dev
+      - uat
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+pr:
+  branches:
+    include:
+      - dev
+      - uat
+      - main
+
+resources:
+  repositories:
+    # The shared templates, pinned to a release tag so a template change
+    # never surprises a service. Bump the tag deliberately.
+    - repository: templates
+      type: github
+      name: Urchman104u/azure-pipelines-templates
+      endpoint: github-connection          # GitHub service connection name
+      ref: refs/tags/v1.0.0
+    # The GitOps repo that Argo CD watches.
+    - repository: gitops
+      type: github
+      name: your-github-user/gitops-manifests
+      endpoint: github-connection
+      ref: refs/heads/main
+
+extends:
+  template: templates/ci-cloud-workflow.yml@templates
+  parameters:
+    serviceName: 'orders-api'
+    imageRepository: 'orders-api'
+    k8sDeploymentName: 'orders-api'
+    k8sServiceName: 'orders-api'
+
+    appType: 'java'
+    javaVersion: '21'
+    pomFilePath: 'pom.xml'
+    runTests: true
+
+    containerRegistry: 'acrdemoplatform'
+    dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
+    buildContext: '$(Build.SourcesDirectory)'
+    signImages: true
+
+    # Private AKS: use a self-hosted pool that runs inside the cluster's VNet.
+    agentPool: 'private-aks-agents'
+    gitOpsRepoAlias: 'gitops'
+
+    appConfig:
+      SPRING_PROFILES_ACTIVE: 'kubernetes'
+      LOG_LEVEL: 'INFO'
+
+    includeApimSync: true
+    apimApiId: 'orders-api'
+    apimApiPath: 'orders'
+    apimApiDisplayName: 'Orders API'
+
+    enableSonar: true
+    sonarServiceConnection: 'sonarcloud'
+    sonarOrganization: 'your-sonarcloud-org'
+    sonarProjectKey: 'your-sonarcloud-org_orders-api'
+    sonarProjectName: 'Orders API'
+
+    enablePrNotify: true
+    notifyEmail: 'change-approvals@example.com'
+    smtpHost: '$(smtpHost)'                 # from a variable group
+    smtpFromAddress: 'pipelines@example.com'
+    smtpUsernameSecret: 'smtpUsername'      # NAME of a secret variable
+    smtpPasswordSecret: 'smtpPassword'      # NAME of a secret variable
+
+    sandbox:
+      armServiceConnection: 'azure-nonprod'
+      apimServiceConnection: 'azure-nonprod'
+      adoEnvironment: 'aks-sandbox'
+      aksClusterName: 'aks-nonprod-weu'
+      aksResourceGroup: 'rg-aks-nonprod'
+      namespace: 'orders'                  # becomes orders-dev, orders-uat ...
+      keyVaultName: 'kv-signing-nonprod'
+      cosignKeyName: 'cosign-nonprod'
+      apimInstanceName: 'apim-nonprod-weu'
+      apimResourceGroup: 'rg-apim-nonprod'
+    prod:
+      armServiceConnection: 'azure-prod'
+      apimServiceConnection: 'azure-prod'
+      adoEnvironment: 'aks-prod'           # put approvals on this environment
+      aksClusterName: 'aks-prod-weu'
+      aksResourceGroup: 'rg-aks-prod'
+      namespace: 'orders-prod'
+      keyVaultName: 'kv-signing-prod'
+      cosignKeyName: 'cosign-prod'
+      apimInstanceName: 'apim-prod-weu'
+      apimResourceGroup: 'rg-apim-prod'

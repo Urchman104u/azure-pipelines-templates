@@ -1,0 +1,77 @@
+# =============================================================================
+# templates/steps/frontend-build.yml
+#
+# Build a React (Vite) or Angular single-page app with npm.
+#
+# Conventions the consuming repo follows (see docs/SETUP.md):
+#   - package-lock.json is committed (npm ci needs it)
+#   - optional "lint" and "test:ci" scripts; missing scripts are skipped
+#   - "build" writes static files to distFolder
+# =============================================================================
+
+parameters:
+  - name: frontendType
+    type: string
+    default: 'react-vite'
+    values:
+      - 'react-vite'
+      - 'angular'
+  - name: nodeVersion
+    type: string
+    default: '20.x'
+  - name: workingDirectory
+    type: string
+    default: '$(System.DefaultWorkingDirectory)'
+  - name: runTests
+    type: boolean
+    default: true
+  # Vite: 'dist'. Angular 17+: 'dist/<project>/browser'.
+  - name: distFolder
+    type: string
+    default: 'dist'
+  - name: publishArtifact
+    type: boolean
+    default: true
+  - name: artifactName
+    type: string
+    default: 'drop'
+
+steps:
+  - task: UseNode@1
+    displayName: 'Install Node.js ${{ parameters.nodeVersion }}'
+    inputs:
+      version: '${{ parameters.nodeVersion }}'
+
+  - task: Cache@2
+    displayName: 'Restore npm cache'
+    inputs:
+      key: 'npm | "$(Agent.OS)" | ${{ parameters.workingDirectory }}/package-lock.json'
+      restoreKeys: |
+        npm | "$(Agent.OS)"
+      path: '$(Pipeline.Workspace)/.npm'
+
+  - script: npm ci --cache "$(Pipeline.Workspace)/.npm" --prefer-offline
+    displayName: 'npm ci'
+    workingDirectory: '${{ parameters.workingDirectory }}'
+
+  - script: npm run lint --if-present
+    displayName: 'npm run lint'
+    workingDirectory: '${{ parameters.workingDirectory }}'
+
+  - ${{ if eq(parameters.runTests, true) }}:
+    - script: npm run test:ci --if-present
+      displayName: 'npm run test:ci (${{ parameters.frontendType }})'
+      workingDirectory: '${{ parameters.workingDirectory }}'
+      env:
+        CI: 'true'
+
+  - script: npm run build
+    displayName: 'npm run build (${{ parameters.frontendType }})'
+    workingDirectory: '${{ parameters.workingDirectory }}'
+
+  - ${{ if eq(parameters.publishArtifact, true) }}:
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish artifact: ${{ parameters.artifactName }}'
+      inputs:
+        targetPath: '${{ parameters.workingDirectory }}/${{ parameters.distFolder }}'
+        artifact: '${{ parameters.artifactName }}'

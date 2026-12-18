@@ -1,0 +1,166 @@
+# =============================================================================
+# templates/steps/image-sign.yml
+#
+# Sign a pushed container image with cosign, using a key that lives in Azure
+# Key Vault (azurekms://), attach a build-provenance attestation, then verify
+# the signature straight away so a broken signing setup fails loudly.
+#
+# Why a Key Vault key instead of a cosign.key file:
+#   The private key never leaves Key Vault. The pipeline's service connection
+#   only holds "sign" permission on that one key: no key material on the agent,
+#   no secret to rotate in the pipeline.
+#
+# One-time setup per environment (see docs/SETUP.md):
+#   az keyvault key create --vault-name <vault> --name <key> \
+#       --kty EC --curve P-256 --ops sign verify
+#   Grant the service connection identity "Key Vault Crypto User" on the key.
+#
+# Downstream, an admission controller (Kyverno / Ratify) or `cosign verify`
+# can prove an image came from this pipeline before it is allowed to run.
+#
+# Transparency log: --tlog-upload=false keeps signatures off the public Rekor
+# log, which suits a private registry. Pinned to cosign 2.x; see the roadmap
+# for the cosign 3 migration.
+# =============================================================================
+
+parameters:
+  # Must be digest-pinned: <registry>/<repo>@sha256:<digest>
+  - name: imageRef
+    type: string
+  # Azure Resource Manager service connection with sign rights on the key.
+  - name: azureSubscription
+    type: string
+  - name: keyVaultName
+    type: string
+  - name: keyName
+    type: string
+  - name: cosignVersion
+    type: string
+    default: '2.6.6'
+  - name: attestProvenance
+    type: boolean
+    default: true
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if command -v cosign >/dev/null 2>&1; then
+        echo "cosign already installed:"
+        cosign version
+        exit 0
+      fi
+      INSTALL_DIR="${AGENT_TEMPDIRECTORY}/cosign-bin"
+      mkdir -p "$INSTALL_DIR"
+      BASE_URL="https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}"
+      curl -sSfL --retry 3 --retry-delay 5 -o "${INSTALL_DIR}/cosign" "${BASE_URL}/cosign-linux-amd64"
+      # Verify the download against the published checksum before running it.
+      curl -sSfL --retry 3 --retry-delay 5 -o "${INSTALL_DIR}/checksums.txt" "${BASE_URL}/cosign_checksums.txt"
+      EXPECTED="$(grep ' cosign-linux-amd64$' "${INSTALL_DIR}/checksums.txt" | awk '{print $1}')"
+      ACTUAL="$(sha256sum "${INSTALL_DIR}/cosign" | awk '{print $1}')"
+      if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+        echo "##[error]cosign checksum mismatch (expected '${EXPECTED}', got '${ACTUAL}')."
+        exit 1
+      fi
+      chmod +x "${INSTALL_DIR}/cosign"
+      echo "##vso[task.prependpath]${INSTALL_DIR}"
+      "${INSTALL_DIR}/cosign" version
+    displayName: 'cosign: install v${{ parameters.cosignVersion }} (checksum-verified)'
+    env:
+      COSIGN_VERSION: ${{ parameters.cosignVersion }}
+
+  - task: AzureCLI@2
+    displayName: 'cosign: sign image with Key Vault key'
+    inputs:
+      azureSubscription: '${{ parameters.azureSubscription }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      addSpnToEnvironment: true
+      inlineScript: |
+        set -euo pipefail
+        case "$IMAGE_REF" in
+          *@sha256:*) ;;
+          *)
+            echo "##[error]imageRef must be digest-pinned (repo@sha256:...), got: ${IMAGE_REF}"
+            echo "##[error]Signing a mutable tag risks signing a different image than the one scanned."
+            exit 1
+            ;;
+        esac
+
+        KEY_URI="azurekms://${KEYVAULT_NAME}.vault.azure.net/${KEY_NAME}"
+        echo "Signing ${IMAGE_REF} with ${KEY_URI}"
+        cosign sign \
+          --key "$KEY_URI" \
+          --tlog-upload=false \
+          --yes \
+          -a "pipeline=${BUILD_DEFINITIONNAME}" \
+          -a "run=${BUILD_BUILDID}" \
+          -a "commit=${BUILD_SOURCEVERSION}" \
+          "$IMAGE_REF"
+    env:
+      IMAGE_REF: ${{ parameters.imageRef }}
+      KEYVAULT_NAME: ${{ parameters.keyVaultName }}
+      KEY_NAME: ${{ parameters.keyName }}
+
+  - ${{ if eq(parameters.attestProvenance, true) }}:
+    - task: AzureCLI@2
+      displayName: 'cosign: attach build-provenance attestation'
+      inputs:
+        azureSubscription: '${{ parameters.azureSubscription }}'
+        scriptType: bash
+        scriptLocation: inlineScript
+        addSpnToEnvironment: true
+        inlineScript: |
+          set -euo pipefail
+          KEY_URI="azurekms://${KEYVAULT_NAME}.vault.azure.net/${KEY_NAME}"
+          PREDICATE="${AGENT_TEMPDIRECTORY}/provenance.json"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          python3 - "$PREDICATE" "$BUILT_AT" <<'PY'
+          import json, os, sys
+          path, built_at = sys.argv[1], sys.argv[2]
+          predicate = {
+              "builder": {"id": os.environ["SYSTEM_COLLECTIONURI"] + os.environ["SYSTEM_TEAMPROJECT"] + "/_build"},
+              "buildType": "https://learn.microsoft.com/azure/devops/pipelines",
+              "invocation": {
+                  "pipeline": os.environ["BUILD_DEFINITIONNAME"],
+                  "runId": os.environ["BUILD_BUILDID"],
+              },
+              "materials": [{
+                  "uri": os.environ["BUILD_REPOSITORY_URI"],
+                  "digest": {"sha1": os.environ["BUILD_SOURCEVERSION"]},
+                  "ref": os.environ["BUILD_SOURCEBRANCH"],
+              }],
+              "metadata": {"buildFinishedOn": built_at},
+          }
+          with open(path, "w", encoding="utf-8") as handle:
+              json.dump(predicate, handle, indent=2)
+          PY
+
+          cosign attest \
+            --key "$KEY_URI" \
+            --type slsaprovenance \
+            --predicate "$PREDICATE" \
+            --tlog-upload=false \
+            --yes \
+            "$IMAGE_REF"
+      env:
+        IMAGE_REF: ${{ parameters.imageRef }}
+        KEYVAULT_NAME: ${{ parameters.keyVaultName }}
+        KEY_NAME: ${{ parameters.keyName }}
+
+  - task: AzureCLI@2
+    displayName: 'cosign: verify signature'
+    inputs:
+      azureSubscription: '${{ parameters.azureSubscription }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      addSpnToEnvironment: true
+      inlineScript: |
+        set -euo pipefail
+        KEY_URI="azurekms://${KEYVAULT_NAME}.vault.azure.net/${KEY_NAME}"
+        cosign verify --key "$KEY_URI" --insecure-ignore-tlog=true "$IMAGE_REF" >/dev/null
+        echo "Signature verified for ${IMAGE_REF}"
+    env:
+      IMAGE_REF: ${{ parameters.imageRef }}
+      KEYVAULT_NAME: ${{ parameters.keyVaultName }}
+      KEY_NAME: ${{ parameters.keyName }}
