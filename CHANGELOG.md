@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/):
 consuming pipelines pin a tag, so a breaking parameter change means a new major version.
 
+## [1.1.0] - 2026-12-19
+
+### Fixed
+- `ci-cloud-workflow.yml` Promote stage: fail with a clear error when the GitOps manifest has no image line
+  for `<registry>.azurecr.io/<imageRepository>`. Previously `sed` silently matched nothing, the stage
+  reported "already points at" the new digest, and VerifyRollout timed out later with a misleading message.
+  Found while onboarding the first consuming service
+  ([orders-api](https://github.com/Urchman104u/orders-api)).
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

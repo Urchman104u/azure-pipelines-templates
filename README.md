@@ -51,7 +51,7 @@ resources:
       type: github
       name: Urchman104u/azure-pipelines-templates
       endpoint: github-connection
-      ref: refs/tags/v1.0.0
+      ref: refs/tags/v1.1.0
 
 extends:
   template: templates/ci-cloud-workflow.yml@templates
@@ -122,6 +122,13 @@ python -m unittest discover -s tests -v
 - **Inline scripts instead of separate `.ps1`/`.sh` files.** Templates stay self-contained: the IIS server never needs to reach GitHub. CI extracts the scripts and lints them, so they're still checked.
 - **Report-only gates on sandbox branches.** This keeps feature work moving. The gate is enforced where it matters: on PRs into protected branches and on prod builds.
 - **cosign 2.x pinned.** It's stable with Azure Key Vault KMS. Moving to cosign 3 (bundle format) is on the roadmap.
+
+## Used by
+
+- [orders-api](https://github.com/Urchman104u/orders-api): a Node.js service that extends `ci-cloud-workflow.yml`
+  and deploys through Argo CD onto [aks-gitops-platform](https://github.com/Urchman104u/aks-gitops-platform).
+  Its CI checks its `azure-pipelines.yml` against this repo's parameter contract at the pinned tag.
+  Onboarding it surfaced the silent-promotion bug fixed in v1.1.0.
 
 ## Roadmap
 

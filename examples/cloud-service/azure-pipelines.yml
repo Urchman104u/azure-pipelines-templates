@@ -29,7 +29,7 @@ resources:
       type: github
       name: Urchman104u/azure-pipelines-templates
       endpoint: github-connection          # GitHub service connection name
-      ref: refs/tags/v1.0.0
+      ref: refs/tags/v1.1.0
     # The GitOps repo that Argo CD watches.
     - repository: gitops
       type: github

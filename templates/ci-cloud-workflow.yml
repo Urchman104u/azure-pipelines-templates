@@ -662,6 +662,15 @@ stages:
                     # Replace a tag (:x) or a previous digest (@sha256:x) for THIS image only.
                     sed -i -E "s#(image:[[:space:]]*)${ESCAPED_NAME}(:[^[:space:]]+|@sha256:[a-f0-9]+)#\1${NEW_REF}#" "$MANIFEST"
                     echo "After:  $(grep -E 'image:' "$MANIFEST" | head -n1)"
+                    # sed exits 0 even when nothing matched. Without this check a
+                    # manifest pointing at another registry would be left as is,
+                    # reported as "already up to date", and the rollout check
+                    # would time out minutes later with a misleading error.
+                    if ! grep -qF "$NEW_REF" "$MANIFEST"; then
+                      echo "##[error]${MANIFEST} has no 'image: ${IMAGE_NAME}:<tag>' or '${IMAGE_NAME}@sha256:<digest>' line to update."
+                      echo "##[error]Check containerRegistry and imageRepository, or set the registry in the manifest when onboarding the service."
+                      exit 1
+                    fi
 
                     git config user.name "Azure Pipelines"
                     git config user.email "pipelines@noreply.local"

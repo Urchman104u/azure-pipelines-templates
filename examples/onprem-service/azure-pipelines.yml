@@ -30,7 +30,7 @@ resources:
       type: github
       name: Urchman104u/azure-pipelines-templates
       endpoint: github-connection
-      ref: refs/tags/v1.0.0
+      ref: refs/tags/v1.1.0
 
 extends:
   template: templates/ci-onprem-workflow.yml@templates
